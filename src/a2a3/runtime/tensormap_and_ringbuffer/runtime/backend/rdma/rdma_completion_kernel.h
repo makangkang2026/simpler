@@ -65,9 +65,11 @@ inline __aicore__ bool fail_request(AsyncCtx &ctx) {
     return false;
 }
 
-template <bool Put, typename Scratch>
-inline __aicore__ bool
-submit_checked(AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratch, uint32_t sync_id) {
+template <bool Put, bool Defer = true, typename Scratch>
+inline __aicore__ bool submit_checked(
+    AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratch, uint32_t sync_id,
+    pto::comm::AsyncSession *existing_session = nullptr, pto::comm::AsyncEvent *result = nullptr
+) {
     if (!async_ctx_is_deferred(ctx) || !ctx.task_token.is_valid() || ctx.completion_count == nullptr ||
         ctx.completion_entries == nullptr || ctx.completion_error_code == nullptr ||
         ctx.completion_capacity > MAX_COMPLETIONS_PER_TASK || request.comm_context == 0 ||
@@ -106,11 +108,17 @@ submit_checked(AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratc
         return fail_request(ctx);
     if (local == 0 || remote == 0 || local > UINT64_MAX - context->winSize || remote > UINT64_MAX - context->winSize)
         return fail_request(ctx);
-    pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
-            scratch, workspace_gm, context->rankId, session, sync_id, static_cast<uint32_t>(request.qp_index)
-        ))
+    pto::comm::AsyncSession local_session;
+    auto &session = existing_session ? *existing_session : local_session;
+    if (existing_session) {
+        if (!session.valid || session.engine != pto::comm::DmaEngine::RDMA || session.contextGm != workspace_gm ||
+            session.syncId != sync_id || session.qpIdxBase != request.qp_index)
+            return fail_request(ctx);
+    } else if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
+                   scratch, workspace_gm, context->rankId, session, sync_id, static_cast<uint32_t>(request.qp_index)
+               )) {
         return fail_request(ctx);
+    }
     const auto execution = pto::comm::rdma::MakeExecContext(session, static_cast<uint32_t>(request.peer_rank));
     auto *queue = pto::comm::rdma::in_die::GetQueue(info, request.peer_rank, request.qp_index);
     if (queue->sq.head == 0 || queue->sq.tail == 0 || queue->cq.tail == 0 || queue->sq.doorbell == 0 ||
@@ -146,6 +154,11 @@ submit_checked(AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratc
         reinterpret_cast<uint64_t>(record.addr) != cq.buffer + uint64_t(index & (cq.depth - 1)) * cq.stride ||
         record.expected != ((index & cq.depth) == 0 ? 1U : 0U))
         return fail_request(ctx);
+    if constexpr (!Defer) {
+        if (result == nullptr) return fail_request(ctx);
+        *result = event;
+        return true;
+    }
     const CompletionToken token{
         event.handle, 0, COMPLETION_ENGINE_ROCE, COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE, workspace.addr
     };

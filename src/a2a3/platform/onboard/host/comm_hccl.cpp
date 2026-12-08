@@ -122,6 +122,7 @@ struct DomainAllocation {
     pto::comm::Workspace rdma_workspace{};
     pto::comm::rdma::in_die::Device *rdma_bootstrap_device = nullptr;
     void *rdma_window = nullptr;
+    size_t rdma_window_size = 0;
     void *rdma_workspace_addr = nullptr;
     std::string rdma_rootinfo;
     std::string rdma_abort_path;
@@ -1706,6 +1707,7 @@ static int domain_alloc_via_rdma(
     if (aclrtMalloc(&owner->rdma_window, window_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
         aclrtMemset(owner->rdma_window, window_size, 0, window_size) != ACL_SUCCESS)
         return -1;
+    owner->rdma_window_size = window_size;
     local.window = reinterpret_cast<uint64_t>(owner->rdma_window);
     std::vector<Endpoint> peers(rank_count);
     if (!domain_host_all_gather(owner, &local, sizeof(local), peers.data())) return -1;
@@ -1906,6 +1908,13 @@ extern "C" int comm_query_domain_allocation(
     std::vector<CommAllocationSpan> views;
     views.reserve(owner.peer_windows.size() + owner.host_windows.size() + 2);
     views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
+#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
+    if (owner.rdma_domain) {
+        // RDMA owns an ACL allocation; peer MRs are not locally mapped windows.
+        views.push_back({reinterpret_cast<uint64_t>(owner.rdma_window), owner.rdma_window_size});
+        return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+    }
+#endif
     if (owner.host_window_size != 0) {
         if (!owner.host_windows.at(owner.rank).registered) return -1;
         for (const auto &window : owner.host_windows) {
