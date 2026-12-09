@@ -388,6 +388,7 @@ static bool prepare_task(
     out->slot_state->logical_block_num = block_num;
     out->slot_state->active_mask = active_mask;
     out->slot_state->task_attrs = task_attrs;
+    out->slot_state->may_defer = args.launch_spec.may_defer();
     out->slot_state->task_kind = active_mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL;
     orch->ready_queue_populations.add_task(active_mask, task_attrs, out->slot_state->task_kind);
     // payload.fanin_count is left untouched here: submit_task_common zeroes it before
@@ -939,7 +940,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     // A Graph body may allocate. The allocation records as a kernel-less sub-task
     // — the same shape submit_dummy_task records — and replay reserves the
     // intermediate heap for every sub-task anyway, so the outputs land at
-    // addresses the replayed Definition derives for itself.
+    // addresses the replayed Graph derives for itself.
     //
     // An allocation is transparent to early-dispatch qualification inside a body
     // exactly as it is at top level: its output is ready at creation, so it must

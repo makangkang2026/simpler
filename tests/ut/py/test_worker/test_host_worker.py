@@ -786,21 +786,17 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
 def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, automatic, undersized):
     class FakeParentWorker:
         def __init__(self) -> None:
-            self.initial_admission_depths: list[int] = []
             self.configured_depths: list[int] = []
             self.configured_pending_depths: list[int] = []
             self.configured_launch_depths: list[int] = []
             self.next_level_calls: list[tuple[int, int, int, int]] = []
             self.initialized = False
 
-        def configure_pipeline_depth(
-            self, depth: int, pending_depth: int = 0, launch_depth: int = 1, initial_admission_depth: int = 0
-        ) -> None:
+        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
             # Three budgets: the negotiated native pipeline-slot depth, the
             # logical admission cap that defaults to deriving from it, and how
             # many of those runs may have device work launched at once.
             assert not self.initialized
-            self.initial_admission_depths.append(initial_admission_depth)
             self.configured_depths.append(int(depth))
             self.configured_pending_depths.append(int(pending_depth))
             self.configured_launch_depths.append(int(launch_depth))
@@ -825,11 +821,12 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         num_sub_workers=0,
         platform="a2a3",
         runtime="host_build_graph",
+        device_ips=None,
         **({} if automatic else {"pipeline_depth": 2}),
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
     depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
-    grants = (directory, directory) if automatic else (2, 1)
+    grants = (4, 3) if automatic else (2, 1)
     # _init_hierarchical resolves this before creating mailboxes; this fixture
     # enters _start_hierarchical directly after replacing those resources.
     worker._mailbox_granted_sets = worker._requested_chip_pipeline_depth()
@@ -884,12 +881,9 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             shm.close()
             shm.unlink()
 
-    assert fake_parent.configured_depths == [min(depths)]
-    assert fake_parent.initial_admission_depths == [1 if automatic else 0]
+    assert fake_parent.configured_depths == [3 if automatic else min(depths)]
     assert fake_parent.configured_pending_depths == [0]
-    # One launched run: the default launch depth, and no more than the grant the narrower child
-    # published could hold anyway.
-    assert fake_parent.configured_launch_depths == [directory if automatic else 1]
+    assert fake_parent.configured_launch_depths == [3 if automatic else 1]
     assert [call[2:] for call in fake_parent.next_level_calls] == list(zip((12001, 12002), grants))
     # Each registration carries the extent of the region this process actually mapped, not the one
     # the grant it publishes would imply: the C++ side checks the second against the first, so a
@@ -917,10 +911,8 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
             self.sub_workers: list[int] = []
             self.configured = None
 
-        def configure_pipeline_depth(
-            self, depth: int, pending_depth: int = 0, launch_depth: int = 1, initial_admission_depth: int = 0
-        ) -> None:
-            self.configured = (depth, pending_depth, launch_depth, initial_admission_depth)
+        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
+            self.configured = (depth, pending_depth, launch_depth)
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._sub_shms if shm._fd == fd)
@@ -974,7 +966,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
 
     assert worker._worker is not None
     assert worker._worker.initialized
-    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1, 0)
+    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1)
     assert worker._worker.sub_workers == [13001]
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("fork",), ("writer",)]
@@ -6550,7 +6542,7 @@ class TestDirectControlOrdering:
         """Wire a worker that can reach a child: a native Worker to drive the call and a
         native Orchestrator to assert the whole-run fence on.
 
-        `alloc_child_tensor` range-checks `worker_id` against `_chip_shms` and takes an
+        `device_memory` range-checks `worker_id` against `_chip_shms` and takes an
         operation lease, so the worker must look like a READY L3 with one chip.
         """
         from unittest.mock import MagicMock  # noqa: PLC0415
@@ -6571,7 +6563,7 @@ class TestDirectControlOrdering:
 
     @staticmethod
     def _alloc(worker):
-        return worker.alloc_child_tensor(0, (16,), DataType.FLOAT32)
+        return worker.device_memory(worker_id=0).malloc(64)
 
     @pytest.mark.parametrize("admission_fails", [False, True])
     def test_control_inside_a_run_passes_admission_before_malloc(self, admission_fails):
@@ -6757,7 +6749,7 @@ class TestDirectControlOrdering:
         b_handle = RunHandle(worker_b, 1, (), worker_mod._RunResources())
         worker_b._accepted_run_handles.add(b_handle)
 
-        with worker_a._control_reservation("Worker.malloc"):
+        with worker_a._control_reservation("malloc"):
             with pytest.raises(RuntimeError, match="still in flight"):
                 self._alloc(worker_b)
 
@@ -6768,17 +6760,14 @@ class TestDirectControlOrdering:
         finds the parent's frame rather than falling through to a reservation
         the parent's own open callback would deadlock on.
         """
-        parent = Worker(level=4, num_sub_workers=0)
-        parent._worker = cast(Any, object())
+        parent, _, native_parent = TestRemoteControlOrdering._worker()
         child = Worker(level=3, num_sub_workers=0)
-        child._worker = cast(Any, object())
-        orch_parent, native_parent = self._orch(parent)
-        orch_child, native_child = self._orch(child)
+        _, native_child = self._orch(child)
 
         with orch_mod._callback_run(5, parent):
             with orch_mod._callback_run(9, child):
                 self._alloc(child)
-                self._alloc(parent)
+                parent.remote_malloc(worker=0, nbytes=4)
         native_child.await_run_admission.assert_called_once_with(9)
         native_parent.await_run_admission.assert_called_once_with(5)
 
@@ -6820,24 +6809,34 @@ class TestDirectControlOrdering:
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             self._alloc(worker)
 
-    def test_a_mailbox_query_takes_the_same_ordering_as_a_command(self):
-        """`committed_device_memory` is a read, but it travels the same mailbox.
+    @pytest.mark.parametrize("direct_mpi", [False, True], ids=["mailbox", "direct-mpi"])
+    def test_memory_query_takes_the_same_ordering_as_a_command(self, direct_mpi):
+        """Both accounting entry points take the chip's direct-control admission.
 
         Answered from behind a run that is still allocating, the number
         describes neither the state before nor the state after.
         """
         worker = Worker(level=3, num_sub_workers=0)
         orch, native = self._orch(worker)
+        if direct_mpi:
+            worker._chip_shms = []
+            worker._mpi_direct_worker_ids = [0]
         native.committed_device_memory.return_value = 4096
 
         with orch_mod._callback_run(11, worker):
             assert orch.committed_device_memory(0) == 4096
-        native.await_run_admission.assert_called_once_with(11)
+            assert worker.committed_device_memory(0) == 4096
+            orch_mod._admit_task_submission(worker)
+            with pytest.raises(RuntimeError, match="cannot follow a task submission"):
+                worker.committed_device_memory(0)
+        assert [call.args for call in native.await_run_admission.call_args_list] == [(11,), (11,)]
 
         handle = RunHandle(worker, 1, (), worker_mod._RunResources())
         worker._accepted_run_handles.add(handle)
         with pytest.raises(RuntimeError, match="still in flight"):
             orch.committed_device_memory(0)
+        with pytest.raises(RuntimeError, match="still in flight"):
+            worker.committed_device_memory(0)
 
     def test_device_memory_info_routes_logical_id_and_takes_mailbox_ordering(self):
         worker = Worker(level=3, num_sub_workers=0)
@@ -6873,7 +6872,7 @@ class TestDirectControlOrdering:
     def test_every_worker_device_entry_point_takes_the_fence(self):
         """The Worker is the single choke point for device control.
 
-        `alloc_child_tensor` / `free` / `copy_to` reach a child outside any TaskSlot,
+        `malloc` / `free` / `copy_to` reach a child outside any TaskSlot,
         so each one issued inside a run must wait for that run to hold the FIFO head.
         """
         from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
@@ -6890,7 +6889,7 @@ class TestDirectControlOrdering:
                 worker.copy_to(handle, host)
                 assert native.await_run_admission.call_count == 2
 
-                worker.free(handle)
+                worker.device_memory(worker_id=0).free(handle)
                 assert native.await_run_admission.call_count == 3
             assert native.await_run_admission.call_args_list == [call(7), call(7), call(7)]
         finally:
@@ -8747,7 +8746,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
         with pytest.raises(RuntimeError, match="no further work is admitted"):
-            with worker._control_reservation("Worker.malloc"):
+            with worker._control_reservation("malloc"):
                 pass
 
 
@@ -9162,7 +9161,7 @@ class TestChipChildCopyHandles:
         # comes back byte-for-byte proves both ends resolved on the side that owns them.
         payload = bytes(range(64))
         with fake_chip_l3(monkeypatch) as hw:
-            device = hw.alloc_child_tensor(0, (64,), DataType.UINT8)
+            device = hw.device_memory(worker_id=0).malloc(64)
             src = hw.create_buffer(64)
             dst = hw.create_buffer(64)
             src_shm, dst_shm = src.shm, dst.shm

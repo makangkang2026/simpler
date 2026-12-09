@@ -422,12 +422,12 @@ static int publish_graph_section(
     }
 }
 
-static void get_graph_definition_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
+static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
     if (runner_ctx == nullptr) return;
     try {
-        static_cast<DeviceRunnerBase *>(runner_ctx)->get_graph_definition_staging(pipeline_slot, addr, size);
+        static_cast<DeviceRunnerBase *>(runner_ctx)->get_graph_staging(pipeline_slot, addr, size);
     } catch (...) {}
 }
 
@@ -696,7 +696,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
-    .get_graph_definition_staging = get_graph_definition_staging,
+    .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,
     .acquire_sm_mirror = acquire_sm_mirror,
@@ -2634,10 +2634,11 @@ static void collect_completion_feedback(OnboardNativeRunContext *state) {
     runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
 }
 
-static int retire_completed_native_run(OnboardNativeRunContext *state) {
+static int retire_completed_native_run(OnboardNativeRunContext *state, bool after_blocking_wait = false) {
     if (state->execution_retired) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const int rc = state->runner->retire_completed_execution(*state->active_execution);
+    const int rc = after_blocking_wait ? state->runner->retire_execution_after_wait(*state->active_execution) :
+                                         state->runner->retire_completed_execution(*state->active_execution);
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     if (state->completion_rc == 0) collect_completion_feedback(state);
@@ -2766,7 +2767,7 @@ static int advance_native_run_observation(
                           std::optional<int>(state->runner->wait_execution_proofs(*state->active_execution));
         if (!progress) return 0;
         if (*progress != 0) return *progress;
-        const int retire_rc = retire_completed_native_run(state);
+        const int retire_rc = retire_completed_native_run(state, !cooperative);
         // Physical proof is sticky, but stream-pair retirement can still be
         // temporarily unavailable. Keep the carrier live for the next progress
         // call; only the blocking API requires retirement before it returns.

@@ -498,6 +498,11 @@ propagation on hardware.
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those
 same events under the existing timeout when admission needs physical capacity.
+On A2/A3 the blocking observer then waits up to the configured stream timeout
+to retire the named stream-pair owner. A lock timeout retains the execution for
+a later attempt. Its stream lease and slot remain held through diagnostics.
+The active execution retains its own proof of stream-owner retirement so a
+later poll can resume cleanup even after a joined run retires on the pair.
 Neither operation synchronizes the whole streams or consumes a semantic result.
 An event/observer error without independent stop proof retains unknown debt.
 
@@ -677,7 +682,7 @@ The events are runner-owned per pipeline slot rather than created per run.
 `aclrtResetEvent`, so one pair can serve every run a slot hosts; creating and
 destroying a pair per run would add four device calls to every dispatch and buy
 nothing. This is the same arrangement as the slot's `SlotPersistentArgs` device
-blocks and its retained graph-definition block.
+blocks and its retained Graph image block.
 
 What keeps that safe is that the *facts* are not slot-scoped. Every read and
 mutation on the fence carries the run's `NativeRunIdentity`, so a poller holding

@@ -20,8 +20,11 @@
 #include <pto/comm/async/urma/urma_async_intrin.hpp>
 #include <pto/comm/pto_comm_inst.hpp>
 #endif
+#elif !defined(SIMPLER_URMA_TEST_STUBS)
+#include <pto/common/type.hpp>
 #endif
 #include <pto/comm/async/urma/urma_types.hpp>
+#include <pto/comm/dma_engine.hpp>
 
 #include "platform_comm/comm_context.h"
 
@@ -33,30 +36,9 @@
 #endif
 
 #if defined(__CPU_SIM)
-namespace pto {
-
-struct GlobalTensorDim {
-    static constexpr int DIM_0 = 0;
-    static constexpr int DIM_1 = 1;
-    static constexpr int DIM_2 = 2;
-    static constexpr int DIM_3 = 3;
-    static constexpr int DIM_4 = 4;
-};
-
-enum class Layout : uint8_t {
-    ND = 0,
-    DN = 1,
-};
-
-namespace comm {
+namespace pto::comm {
 struct AsyncSession;
-enum class DmaEngine : uint8_t {
-    SDMA = 0,
-    URMA = 1,
-};
-}  // namespace comm
-
-}  // namespace pto
+}  // namespace pto::comm
 #endif
 
 enum class UrmaOp : uint8_t {
@@ -75,14 +57,11 @@ struct UrmaRequestDescriptor {
 };
 
 #if defined(PTO_URMA_SUPPORTED)
-// The remote descriptor identifies the peer. The local segment is a source for
-// Gather PUT and a destination for Scatter GET.
-template <typename Remote, typename Local>
-struct UrmaSegmentedRequest {
-    __gm__ const Remote *remote;
-    uint32_t remote_count;
-    __gm__ const Local *local;
-    uint32_t local_count;
+struct UrmaGatherRequest {
+    __gm__ uint8_t *dst;
+    __gm__ const pto::comm::GatherSegment *segments;
+    uint32_t segment_count;
+    uint32_t remote_rank;
 };
 #endif
 
@@ -99,17 +78,6 @@ UrmaTget(const DstTensor &dst, const SrcTensor &src, const __gm__ CommWorkspace 
     return UrmaRequestDescriptor<DstTensor, SrcTensor>{UrmaOp::TGET, dst, src, root, src_rank, &urma};
 }
 
-#if defined(PTO_URMA_SUPPORTED)
-inline __aicore__ auto UrmaTget(
-    __gm__ const pto::comm::ScatterSegment *segments, uint32_t segment_count,
-    __gm__ const pto::comm::ScatterSource *sources, uint32_t source_count
-) {
-    return UrmaSegmentedRequest<pto::comm::ScatterSource, pto::comm::ScatterSegment>{
-        sources, source_count, segments, segment_count
-    };
-}
-#endif
-
 template <typename DstTensor, typename SrcTensor>
 inline __aicore__ UrmaRequestDescriptor<DstTensor, SrcTensor>
 UrmaTput(const DstTensor &dst, const SrcTensor &src, __gm__ uint8_t *workspace, uint32_t dest_rank) {
@@ -124,13 +92,10 @@ UrmaTput(const DstTensor &dst, const SrcTensor &src, const __gm__ CommWorkspace 
 }
 
 #if defined(PTO_URMA_SUPPORTED)
-inline __aicore__ auto UrmaTput(
-    __gm__ const pto::comm::GatherDestination *destinations, uint32_t destination_count,
-    __gm__ const pto::comm::GatherSegment *segments, uint32_t segment_count
+inline __aicore__ UrmaGatherRequest UrmaTput(
+    __gm__ uint8_t *dst, __gm__ const pto::comm::GatherSegment *segments, uint32_t segment_count, uint32_t dest_rank
 ) {
-    return UrmaSegmentedRequest<pto::comm::GatherDestination, pto::comm::GatherSegment>{
-        destinations, destination_count, segments, segment_count
-    };
+    return UrmaGatherRequest{dst, segments, segment_count, dest_rank};
 }
 #endif
 
@@ -217,13 +182,17 @@ inline __aicore__ bool can_access_submission_workspace([[maybe_unused]] __gm__ u
 #endif
 }
 
-inline __aicore__ bool valid_domain_workspace(const __gm__ CommWorkspace &urma) {
-    if (!can_access_submission_workspace(reinterpret_cast<__gm__ uint8_t *>(urma.addr)) ||
-        urma.addr % pto::comm::urma::kCacheLineSize != 0 || urma.size < sizeof(UrmaInfo)) {
+inline __aicore__ bool valid_domain_workspace(uint64_t address, uint64_t bytes) {
+    if (!can_access_submission_workspace(reinterpret_cast<__gm__ uint8_t *>(address)) ||
+        address % pto::comm::urma::kCacheLineSize != 0 || bytes < sizeof(UrmaInfo)) {
         return false;
     }
-    auto *info = reinterpret_cast<__gm__ const UrmaInfo *>(urma.addr);
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(address);
     return info->gatherRuntimeBase != 0 && info->gatherRuntimeStride != 0;
+}
+
+inline __aicore__ bool valid_domain_workspace(const __gm__ CommWorkspace &urma) {
+    return valid_domain_workspace(urma.addr, urma.size);
 }
 
 template <typename TensorT>

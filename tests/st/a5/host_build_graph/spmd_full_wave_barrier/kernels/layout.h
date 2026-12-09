@@ -11,8 +11,21 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
-#include <string>
 
-bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, std::string *error);
+namespace full_wave_test {
+
+enum class Scenario : int32_t { Mix, AicFanin, AicDefer, Aiv };
+
+inline constexpr int32_t kWaveCount = 3;
+inline constexpr int32_t kMixRoles = 3;
+inline constexpr int32_t kVectorRoles = 2;
+inline constexpr int32_t kSlotWords = 32;
+inline constexpr int32_t kDeferredClaimSlot = 2 * kSlotWords;
+inline constexpr int32_t kWaveBase = 3 * kSlotWords;
+inline constexpr int32_t kSideWave = -1;
+inline constexpr int32_t kSideValue = 41;
+inline constexpr int32_t kDeferredClaimed = 1;
+inline constexpr int32_t kBadInput = -2;
+
+}  // namespace full_wave_test

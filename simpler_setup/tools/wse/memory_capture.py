@@ -14,13 +14,17 @@ import os
 import subprocess
 import tempfile
 import uuid
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from operator import itemgetter
 from pathlib import Path
 
-from . import PTO_MEMORY_INSTRUCTIONS
+from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks
 
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
+SUMMARY = "memory_summary.json"
+PENDING = ".wse_capture_pending"
+RUN = "wse_capture_run.json"
 
 
 def _uint(row, key):
@@ -162,11 +166,49 @@ class _Windows:
         return event
 
 
+class _OperandGroup:
+    """Observed traffic and disjoint byte ranges for one PTO window and direction."""
+
+    def __init__(self, keep):
+        self.details = [] if keep else None
+        self.count = 0
+        self.measured = 0
+        self.spans = []
+
+    def add(self, event, track_coverage):
+        self.count += 1
+        self.measured += event["bytes"]
+        if self.details is not None:
+            self.details.append({k: event[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
+        if track_coverage:
+            start = event["offset"]
+            end = start + event["bytes"]
+            first = bisect_left(self.spans, start, key=itemgetter(1))
+            last = bisect_right(self.spans, end, key=itemgetter(0))
+            if first < last:
+                start = min(start, self.spans[first][0])
+                end = max(end, self.spans[last - 1][1])
+            self.spans[first:last] = [(start, end)]
+
+
 class _KernelRecords:
-    def __init__(self, windows, detail, mode):
+    def __init__(self, windows, header, summary, projected, activity=None):
+        self.activity = activity
         self.windows = windows
-        self.detail = detail
-        self.mode = mode
+        self.detail = header["tile_detail"]
+        self.mode = header["mode"]
+        self.home_domain = header.get("gm_domain_id")
+        self.summary = summary
+        self.projected = projected
+        self.selected = selected_tasks(header)
+        if self.selected and not projected <= self.selected:
+            raise ValueError("requested tasks fall outside the recorded task selection")
+        self.unseen_tasks = set(self.selected)
+        self.scope_count = 0
+        self.sync_count = 0
+        self.access_counts = {"pe": 0, "host": 0}
+        self.traffic = {"host": {}, "dma": {}, "pe": None if self.detail == "tile_only" else {}}
+        self.remote_bytes = None if self.detail == "tile_only" else {"read": 0, "write": 0}
         self.active = {}
         self.tiles = {}
         self.scopes = []
@@ -175,6 +217,28 @@ class _KernelRecords:
         self.pe_records = 0
         self.tile_records = 0
         self.empty_calls = []
+
+    def keep(self, task):
+        return not self.summary and (not self.projected or task in self.projected)
+
+    def record_access(self, access):
+        actor, op = access["actor"], access["op"]
+        path = _access_locality(access, self.home_domain)
+        if self.mode == "remote" and path != "remote":
+            raise ValueError(f"unexpected {path} access in remote capture")
+        measured = access.get("measured_bytes", access["bytes"])
+        self.access_counts[actor] = self.access_counts.get(actor, 0) + 1
+        if path == "remote" and self.remote_bytes is not None:
+            self.remote_bytes[op] += measured
+        if self.summary or self.projected:
+            traffic = self.traffic[actor]
+            if traffic is not None:
+                traffic.setdefault(path, {"read": 0, "write": 0})[op] += measured
+        if self.activity is not None:
+            self.activity.memory(access, path, measured)
+        if self.keep(access.get("task_id")) or (actor == "host" and not self.summary):
+            access["locality"] = path
+            self.accesses.append(access)
 
     def accept(self, row):
         self.windows.check_live(row)
@@ -192,6 +256,8 @@ class _KernelRecords:
                 "begin_ns": stamp,
                 "last_ns": stamp,
             }
+            if self.activity is not None:
+                self.activity.begin(lane, self.active[lane])
             return
         scope = self.active.get(lane)
         if scope is None or stamp < scope["last_ns"]:
@@ -201,19 +267,7 @@ class _KernelRecords:
             if key in row and _uint(row, key) != scope[key]:
                 raise ValueError(f"{kind} belongs to a different kernel on {lane}")
         if kind == "pe_end":
-            if lane in self.tiles:
-                raise ValueError("unfinished Tile operation at kernel exit")
-            self.active.pop(lane)
-            self.scopes.append(
-                {
-                    "core_id": lane[0],
-                    "pe_id": lane[1],
-                    "task_id": scope["task_id"],
-                    "block_idx": scope["block_idx"],
-                    "begin_ns": scope["begin_ns"],
-                    "end_ns": stamp,
-                }
-            )
+            self.finish_scope(lane, scope, stamp)
         elif kind in ("tile_begin", "pto_begin"):
             self.begin_tile(lane, row, scope, stamp)
         elif kind == "pto_end":
@@ -226,6 +280,26 @@ class _KernelRecords:
             self.operand(lane, row, scope)
         else:
             raise ValueError(f"unexpected {kind} on {lane}")
+
+    def finish_scope(self, lane, scope, stamp):
+        if lane in self.tiles:
+            raise ValueError("unfinished Tile operation at kernel exit")
+        self.active.pop(lane)
+        if self.activity is not None:
+            self.activity.end(lane, stamp)
+        self.scope_count += 1
+        self.unseen_tasks.discard(scope["task_id"])
+        if self.keep(scope["task_id"]):
+            self.scopes.append(
+                {
+                    "core_id": lane[0],
+                    "pe_id": lane[1],
+                    "task_id": scope["task_id"],
+                    "block_idx": scope["block_idx"],
+                    "begin_ns": scope["begin_ns"],
+                    "end_ns": stamp,
+                }
+            )
 
     def begin_tile(self, lane, row, scope, stamp):
         instruction = row["op"]
@@ -241,7 +315,7 @@ class _KernelRecords:
                 raise ValueError(f"invalid legacy Tile entry {instruction!r}")
             event.update(self.windows.footprint(row), op="read" if instruction == "TLOAD" else "write")
         if self.detail == "operands":
-            event["operands"] = []
+            event["operand_groups"] = {}
         self.tiles[lane] = event
 
     def sync_word(self, row, scope, stamp):
@@ -267,7 +341,11 @@ class _KernelRecords:
             if type(row["success"]) is not bool or (not row["success"] and "written" in row):
                 raise ValueError("invalid conditional write")
             event["success"] = row["success"]
-        self.sync_accesses.append(event)
+        self.sync_count += 1
+        if self.activity is not None:
+            self.activity.sync(event)
+        if self.keep(scope["task_id"]):
+            self.sync_accesses.append(event)
         scope["last_ns"] = end
 
     def finish_pto(self, lane, row, stamp):
@@ -277,11 +355,8 @@ class _KernelRecords:
         call.update(pto_call=self.tile_records, end_ns=stamp)
         self.tile_records += 1
         declared = call.pop("declared", None)
-        by_window = {}
-        for operand in call.pop("operands", []):
-            key = (*_window_id(operand), operand["op"])
-            by_window.setdefault(key, []).append({k: operand[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
-        if self.mode == "all" and not row["groups"]:
+        by_window = call.pop("operand_groups", {})
+        if self.keep(call["task_id"]) and self.mode == "all" and not row["groups"]:
             self.empty_calls.append(call)
         seen = set()
         for group in row["groups"]:
@@ -299,8 +374,8 @@ class _KernelRecords:
                 "read" if call["instruction"] == "TLOAD" else "write",
             ):
                 part["logical_bytes"] = declared["bytes"]
-            self.finish_counts(part, group, by_window.pop(key, []), stamp)
-            self.accesses.append(part)
+            self.finish_counts(part, group, by_window.pop(key, None))
+            self.record_access(part)
         if by_window:
             raise ValueError("PTO operands without a matching window/direction summary")
 
@@ -308,12 +383,13 @@ class _KernelRecords:
         tile = self.tiles.pop(lane, None)
         if tile is None or "op" not in tile or stamp < tile["monotonic_ns"]:
             raise ValueError("unmatched Tile end")
-        self.finish_counts(tile, row, tile.get("operands", []), stamp)
+        key = (*_window_id(tile), tile["op"])
+        self.finish_counts(tile, row, tile.pop("operand_groups", {}).get(key))
         tile["end_ns"] = stamp
-        self.accesses.append(tile)
+        self.record_access(tile)
         self.tile_records += 1
 
-    def finish_counts(self, tile, row, details, stamp):
+    def finish_counts(self, tile, row, operands):
         if self.detail == "tile_only":
             if row["measured_bytes"] is not None or row["operand_count"] is not None:
                 raise ValueError("Tile-only capture cannot report measured operands")
@@ -322,22 +398,16 @@ class _KernelRecords:
             if (not count) != (not measured) or count > measured:
                 raise ValueError("inconsistent Tile byte and operand counts")
             if self.detail == "operands":
-                tile["operands"] = details
-                if sum(p["bytes"] for p in details) != measured or len(details) != count:
+                if operands is None:
+                    operands = _OperandGroup(self.keep(tile["task_id"]))
+                if operands.measured != measured or operands.count != count:
                     raise ValueError("Tile operands differ from its measured summary")
-                if any(p["monotonic_ns"] > stamp for p in details):
-                    raise ValueError("operand after Tile exit")
                 if "pto_call" in tile:
-                    # The union can be smaller than traffic when an address is visited repeatedly.
-                    spans = []
-                    for part in sorted(details, key=lambda item: item["offset"]):
-                        lo, hi = part["offset"], part["offset"] + part["bytes"]
-                        if spans and lo <= spans[-1][1]:
-                            spans[-1][1] = max(hi, spans[-1][1])
-                        else:
-                            spans.append([lo, hi])
-                    if [[lo, hi - lo] for lo, hi in spans] != tile.get("ranges", [[tile["offset"], tile["bytes"]]]):
+                    ranges = [[lo, hi - lo] for lo, hi in operands.spans]
+                    if ranges != tile.get("ranges", [[tile["offset"], tile["bytes"]]]):
                         raise ValueError("PTO operand coverage differs from its summary")
+                if operands.details is not None:
+                    tile["operands"] = operands.details
             if "pto_call" in tile and measured < tile["bytes"]:
                 raise ValueError("measured PTO bytes below distinct address coverage")
         tile.update(measured_bytes=row["measured_bytes"], operand_count=row["operand_count"])
@@ -354,23 +424,23 @@ class _KernelRecords:
             if instruction not in ("scalar", "operand"):
                 raise ValueError(f"unknown machine access class {instruction!r}")
             event["instruction"] = instruction
-            self.accesses.append(event)
+            self.record_access(event)
             return
         tile = self.tiles[lane]
         if self.detail != "operands":
             raise ValueError("unexpected machine operand in summarized Tile")
-        if "op" not in tile:
-            tile["operands"].append(event)
-            return
-        if event["op"] != tile["op"] or _window_id(event) != _window_id(tile):
-            raise ValueError("Tile operand has inconsistent direction or window")
-        offset, size = event["offset"], event["bytes"]
-        ranges = tile.get("ranges", [[tile["offset"], tile["bytes"]]])
-        if event["monotonic_ns"] < tile["monotonic_ns"] or not any(
-            start <= offset and offset + size <= start + length for start, length in ranges
-        ):
-            raise ValueError("operand outside Tile footprint or time")
-        tile["operands"].append({k: event[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
+        if "op" in tile:
+            if event["op"] != tile["op"] or _window_id(event) != _window_id(tile):
+                raise ValueError("Tile operand has inconsistent direction or window")
+            offset, size = event["offset"], event["bytes"]
+            ranges = tile.get("ranges", [[tile["offset"], tile["bytes"]]])
+            if not any(start <= offset and offset + size <= start + length for start, length in ranges):
+                raise ValueError("operand outside Tile footprint or time")
+        key = (*_window_id(event), event["op"])
+        groups = tile["operand_groups"]
+        if key not in groups:
+            groups[key] = _OperandGroup(self.keep(tile["task_id"]))
+        groups[key].add(event, track_coverage="op" not in tile)
 
 
 def _access_locality(access, home_domain):
@@ -381,11 +451,16 @@ def _access_locality(access, home_domain):
     return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
 
 
-def resolve_records(lines):  # noqa: PLR0912
+def resolve_records(lines, expected_id=None, *, summary=False):
+    document, _ = _decode_stream(lines, expected_id, summary, frozenset())
+    return document
+
+
+def _decode_stream(lines, expected_id, summary, projected, activity=None):  # noqa: PLR0912
     windows = _Windows()
     header = None
     counts = None
-    host_records = dma_records = dma_accesses = 0
+    dma_records = 0
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
@@ -395,89 +470,130 @@ def resolve_records(lines):  # noqa: PLR0912
             if header is None:
                 if kind != "capture" or row["version"] != 2:
                     raise ValueError("expected a WSE memory capture header")
-                if row["mode"] not in ("all", "remote"):
-                    raise ValueError("unknown memory capture mode")
+                memory = row.get("memory_capture", True)
+                if type(memory) is not bool:
+                    raise ValueError("invalid application memory collection setting")
                 capture_id = row["capture_id"]
                 if not isinstance(capture_id, str) or uuid.UUID(hex=capture_id).hex != capture_id:
                     raise ValueError("invalid WSE memory capture ID")
-                detail = row["tile_detail"]
-                if detail not in ("semantic", "operands", "tile_only"):
+                if expected_id is not None and capture_id != expected_id:
+                    raise ValueError("raw records belong to a different workload launch")
+                if type(row.get("sync_capture", False)) is not bool:
+                    raise ValueError("invalid synchronization collection setting")
+                if memory and row["mode"] not in ("all", "remote"):
+                    raise ValueError("unknown memory capture mode")
+                if memory and row["tile_detail"] not in ("semantic", "operands", "tile_only"):
                     raise ValueError("unknown Tile capture detail")
-                kernel = _KernelRecords(windows, detail, row["mode"])
+                if not memory and (
+                    row["mode"] is not None or row["tile_detail"] is not None or not row["sync_capture"]
+                ):
+                    raise ValueError("sync-only capture requires sync and disabled memory settings")
+                kernel = _KernelRecords(windows, row, summary, projected, activity)
+                tasks = kernel.selected
                 header = row
             elif kind == "window":
                 windows.add(row)
+            elif not memory and kind in ("pe", "host", "dma", "tile_begin", "tile_end", "pto_begin", "pto_end"):
+                raise ValueError("application memory record while memory collection is disabled")
+            elif kind == "sync" and not header.get("sync_capture"):
+                raise ValueError("synchronization record while sync collection is disabled")
             elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "sync"):
+                if kind == "pe_begin" and tasks and _uint(row, "task_id") not in tasks:
+                    raise ValueError("kernel invocation outside selected tasks")
                 kernel.accept(row)
             elif kind == "host":
-                kernel.accesses.append(windows.resolve(row))
-                host_records += 1
+                kernel.record_access(windows.resolve(row))
             elif kind == "dma":
-                operations = list(windows.dma(row, header["mode"], header.get("gm_domain_id")))
-                kernel.accesses.extend(operations)
+                if tasks or projected:
+                    raise ValueError("cannot attribute DMA completion to selected tasks")
+                for operation in windows.dma(row, header["mode"], header.get("gm_domain_id")):
+                    kernel.record_access(operation)
                 dma_records += 1
-                dma_accesses += len(operations)
             elif kind == "close":
                 windows.check_live(row)
                 if kernel.active:
                     raise ValueError("unfinished kernel scopes on Worker close")
                 windows.closed = True
             elif kind == "end":
-                raw = {"pe": kernel.pe_records, "host": host_records, "tile": kernel.tile_records}
+                raw = {"pe": kernel.pe_records, "host": kernel.access_counts["host"], "tile": kernel.tile_records}
                 if dma_records or "dma_records" in row:
                     raw["dma"] = dma_records
                 if header.get("sync_capture"):
-                    raw["sync"] = len(kernel.sync_accesses)
-                elif kernel.sync_accesses:
-                    raise ValueError("unexpected sync records without sync capture")
+                    raw["sync"] = kernel.sync_count
+                elif "sync_records" in row and _uint(row, "sync_records") != 0:
+                    raise ValueError("unexpected sync count without sync capture")
                 if any(_uint(row, key + "_records") != value for key, value in raw.items()):
                     raise ValueError("memory record counts differ from the collector footer")
-                counts = {"pe": len(kernel.accesses) - host_records - dma_accesses, "host": host_records}
-                if dma_accesses:
-                    counts["dma"] = dma_accesses
+                counts = kernel.access_counts
             else:
                 raise ValueError(f"unexpected record {row!r}")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"memory record {number}: {exc}") from exc
     if header is None or counts is None or not windows.closed:
         raise ValueError("incomplete capture: expected Worker windows, close and capture end")
-    kernel.accesses.sort(key=lambda event: event["monotonic_ns"])
-    remote_bytes = None if kernel.detail == "tile_only" else {"read": 0, "write": 0}
-    for access in kernel.accesses:
-        locality = _access_locality(access, header.get("gm_domain_id"))
-        access["locality"] = locality
-        if header["mode"] == "remote" and locality != "remote":
-            raise ValueError(f"unexpected {locality} access in remote capture")
-        if locality == "remote" and remote_bytes is not None:
-            remote_bytes[access["op"]] += access.get("measured_bytes", access["bytes"])
-    return {
-        **(
-            {
-                "sync_accesses": sorted(kernel.sync_accesses, key=lambda r: r["monotonic_ns"]),
-            }
-            if header.get("sync_capture")
-            else {}
-        ),
-        **({"empty_pto_calls": kernel.empty_calls} if kernel.empty_calls and header["mode"] == "all" else {}),
+    return _decoded_documents(kernel, header, raw, counts)
+
+
+def _decoded_documents(kernel, header, raw, counts):
+    tasks = kernel.selected
+    memory = header.get("memory_capture", True)
+    common = {
         **(
             {k: _uint(header, k) for k in ("device_id", "gm_domain_id", "backing_device", "backing_inode")}
             if "device_id" in header
             else {}
         ),
         "tile_detail": kernel.detail,
+        "memory_capture": memory,
+        "sync_capture": header.get("sync_capture", False),
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
         "raw_record_counts": raw,
-        "remote_bytes": remote_bytes,
+        "remote_bytes": kernel.remote_bytes if memory else None,
         "version": header["version"],
         "mode": header["mode"],
         "capture_id": header["capture_id"],
         "backend": "DynamoRIO",
         "complete": True,
-        "record_counts": counts,
-        "kernel_scopes": kernel.scopes,
+        "record_counts": counts if memory else None,
         "clock": "CLOCK_MONOTONIC",
-        "windows": windows.regions,
-        "accesses": kernel.accesses,
+        "windows": kernel.windows.regions,
     }
+
+    totals = {
+        **common,
+        "measured_bytes": kernel.traffic if memory else None,
+        "kernel_scope_count": kernel.scope_count,
+        "sync_count": kernel.sync_count if header.get("sync_capture") else None,
+        **({"observed_selected_tasks": sorted(tasks - kernel.unseen_tasks)} if tasks else {}),
+    }
+    if kernel.summary:
+        if kernel.activity is not None:
+            totals["activity"] = kernel.activity.finish()
+        return totals, None
+
+    kernel.accesses.sort(key=lambda r: r["monotonic_ns"])
+    events = {
+        **common,
+        "accesses": kernel.accesses,
+        "kernel_scopes": kernel.scopes,
+        **({"empty_pto_calls": kernel.empty_calls} if kernel.empty_calls else {}),
+        **(
+            {"sync_accesses": sorted(kernel.sync_accesses, key=lambda r: r["monotonic_ns"])}
+            if header.get("sync_capture")
+            else {}
+        ),
+    }
+    if kernel.projected:
+        events["projected_tasks"] = sorted(kernel.projected)
+        if memory:
+            events["record_counts"] = {"pe": len(kernel.accesses) - counts["host"], "host": counts["host"]}
+        if events["remote_bytes"] is not None:
+            remote = {"read": 0, "write": 0}
+            for access in kernel.accesses:
+                if access["locality"] == "remote":
+                    remote[access["op"]] += access.get("measured_bytes", access["bytes"])
+            events["remote_bytes"] = remote
+    return events, totals if kernel.projected else None
 
 
 def _gm_extent(window):
@@ -504,35 +620,173 @@ def _verify_device_layouts(directory, devices):
             raise ValueError(f"captured GM domain or capacity differs from Device {device} layout")
 
 
-def convert(directory):
-    children = sorted(directory.glob(RAW + ".*"))
+def _raw_streams(directory):
     raw = directory / RAW
+    children = sorted(directory.glob(RAW + ".*"))
+    if children and raw.exists():
+        raise ValueError("expected the chip processes of one local L3 Worker")
     if children:
-        if raw.exists():
-            raise ValueError("expected the chip processes of one local L3 Worker")
-        devices = []
-        for path in children:
-            with path.open() as records:
-                devices.append(resolve_records(records))
-        devices.sort(key=lambda d: d["device_id"])
+        return children
+    if raw.is_file():
+        return [raw]
+    raise ValueError("workload produced no WSE memory capture")
+
+
+def _check_envelopes(paths, receipt):
+    # drrun can return success for a command that never opens a Worker. Verify
+    # every chip stream, including when the user defers full record validation.
+    for path in paths:
+        with path.open("rb") as stream:
+            header = json.loads(stream.readline())
+            if header.get("kind") != "capture" or header.get("capture_id") != receipt["capture_id"]:
+                raise ValueError(f"{path.name}: missing header for the completed workload")
+            for key, default in (("memory_capture", True), ("sync_capture", False)):
+                if key in receipt and header.get(key, default) is not receipt[key]:
+                    raise ValueError(f"{path.name}: {key} differs from the requested capture")
+            # The fixed-format end record contains only integer counters.
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 1024))
+            tail = stream.read().splitlines()
+            if not tail or json.loads(tail[-1]).get("kind") != "end":
+                raise ValueError(f"{path.name}: missing capture footer")
+
+
+def _launch_marker(directory):
+    directory = directory.resolve()
+    return directory.with_name("." + directory.name + PENDING)
+
+
+def convert(directory, *, summary=False, projected=frozenset(), output_dir=None, activity_factory=None):
+    if (directory / PENDING).exists() or _launch_marker(directory).exists():
+        raise ValueError("workload did not finish successfully; raw records are available for diagnosis only")
+    receipt = directory / RUN
+    run = json.loads(receipt.read_bytes()) if receipt.is_file() else None
+    expected_id = run["capture_id"] if run is not None else None
+    if projected and output_dir is None:
+        source = directory.resolve()
+        suffix = f"task-{next(iter(projected))}" if len(projected) == 1 else "tasks"
+        output_dir = source.with_name(f"{source.name}-{suffix}")
+    if output_dir is not None:
+        if not projected or summary:
+            raise ValueError("offline task projection requires --task and --decode events")
+        if output_dir.exists() or output_dir.is_symlink():
+            raise ValueError(f"task projection output already exists: {output_dir}; choose a fresh --output-dir")
+    paths = _raw_streams(directory)
+    if run is not None:
+        _check_envelopes(paths, run)
+    documents, totals = [], []
+    for path in paths:
+        with path.open() as records:
+            activity = None if activity_factory is None else activity_factory()
+            document, full = _decode_stream(records, expected_id, summary, projected, activity)
+        documents.append(document)
+        if full is not None:
+            totals.append(full)
+    multi = paths[0].name != RAW
+    capture = _assemble(directory, documents, multi)
+    if projected:
+        full = _assemble(directory, totals, multi)
+        _publish_summary(directory / SUMMARY, full, paths)
+        return _write_view(directory, output_dir, capture)
+    if summary:
+        return _publish_summary(directory / SUMMARY, capture, paths)
+    return _write_json(directory / RESOLVED, capture)
+
+
+def _publish_summary(path, document, sources):
+    import fcntl  # noqa: PLC0415 -- serialize publishers of this local Unix recording
+
+    # Offline projections and full reports can finish together. Keep a current
+    # full report when an independently verified projection produces the same totals.
+    with sources[0].open("rb") as source:
+        fcntl.flock(source, fcntl.LOCK_EX)
+        if (
+            path.is_file()
+            and not path.is_symlink()
+            and path.stat().st_nlink == 1
+            and "activity" not in document.get("devices", [document])[0]
+            and path.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in sources)
+        ):
+            try:
+                cached = json.loads(path.read_bytes())
+            except ValueError:
+                cached = None
+            if isinstance(cached, dict):
+                streams = cached.get("devices", [cached])
+                if isinstance(streams, list) and all(isinstance(device, dict) for device in streams):
+                    for device in streams:
+                        device.pop("activity", None)
+                    if cached == document:
+                        return path
+        return _write_json(path, document)
+
+
+def _assemble(directory, devices, multi):
+    devices.sort(key=lambda d: d.get("device_id", 0))
+    first = devices[0]
+    if multi:
         if len({d["device_id"] for d in devices}) != len(devices):
             raise ValueError("repeated Device ID in chip process captures")
         _verify_device_layouts(directory, devices)
-        first = devices[0]
-        settings = ("capture_id", "mode", "tile_detail")
-        if any(d[key] != first[key] for d in devices for key in settings):
+        settings = (
+            "capture_id",
+            "mode",
+            "tile_detail",
+            "memory_capture",
+            "sync_capture",
+            "selected_tasks",
+            "projected_tasks",
+        )
+        if any(d.get(key) != first.get(key) for d in devices for key in settings):
             raise ValueError("chip process captures have different IDs or collection settings")
-        capture = {key: first[key] for key in settings}
+        capture = {key: first[key] for key in settings if key in first}
         capture["devices"] = devices
     else:
-        with raw.open() as records:
-            capture = resolve_records(records)
-    output = directory / RESOLVED
-    stream = tempfile.NamedTemporaryFile("w", dir=directory, delete=False)
+        capture = first
+    tasks = set(capture.get("projected_tasks", ())) or selected_tasks(capture)
+    if tasks:
+        if "kernel_scopes" in first:
+            observed = {s["task_id"] for d in devices for s in d["kernel_scopes"]}
+        else:
+            observed = {task for d in devices for task in d["observed_selected_tasks"]}
+        if missing := tasks - observed:
+            raise ValueError(f"selected task IDs did not execute: {sorted(missing)}")
+    return capture
+
+
+def _write_view(directory, output_dir, capture):
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Publish the projection and same-run inputs together; keep large source files
+    # in place. Paths relative to the final directory also work in its sibling staging directory.
+    with tempfile.TemporaryDirectory(dir=output_dir.parent) as tmp:
+        staging = Path(tmp)
+        _write_json(staging / RESOLVED, capture)
+        layouts = [p.parent.relative_to(directory) for p in directory.glob("rank*/d*/dispatch_identity.json")]
+        for folder in [Path("."), *layouts]:
+            dest = staging / folder
+            dest.mkdir(parents=True, exist_ok=True)
+            for name in (
+                "chip_swimlane_records.json",
+                "dispatch_identity.json",
+                "wse_sram.json",
+                "memory_annotations.json",
+                RUN,
+            ):
+                source = directory / folder / name
+                if source.is_file():
+                    (dest / name).symlink_to(os.path.relpath(source.resolve(), (output_dir / folder).resolve()))
+        if output_dir.exists() or output_dir.is_symlink():
+            raise ValueError("task projection output directory already exists")
+        staging.rename(output_dir)
+    return output_dir / RESOLVED
+
+
+def _write_json(output, payload):
+    stream = tempfile.NamedTemporaryFile("w", dir=output.parent, delete=False)
     temporary = Path(stream.name)
     try:
         with stream:
-            json.dump(capture, stream, separators=(",", ":"))
+            json.dump(payload, stream, separators=(",", ":"))
             stream.write("\n")
         temporary.replace(output)
     finally:
@@ -540,8 +794,103 @@ def convert(directory):
     return output
 
 
+def _parse_workload(parser):
+    args = parser.parse_args()
+    operands = args.operands
+    if operands[:1] == ["--"]:
+        operands = operands[1:]
+    if not operands:
+        parser.error("a capture directory is required")
+    args.directory = Path(operands[0])
+    # Accept options on either side of the directory; the first program argument ends option parsing.
+    command = parser.parse_args(operands[1:], namespace=args).operands
+    if command[:1] == ["--"]:
+        command = command[1:]
+    return args, command
+
+
+def launch_capture(directory, command, *, drrun, client, memory, sync, mode="all", tile_detail="semantic"):
+    """Record one workload without decoding it. Return after all chip processes close their streams."""
+    if not memory and not sync:
+        raise ValueError("capture requires memory or sync")
+    if mode not in ("all", "remote") or tile_detail not in ("semantic", "operands", "tile_only"):
+        raise ValueError("invalid memory capture settings")
+    if not memory and (mode != "all" or tile_detail != "semantic"):
+        raise ValueError("memory capture options require application memory collection")
+    directory.mkdir(parents=True, exist_ok=True)
+    raw = (directory / RAW).resolve()
+    capture_id = uuid.uuid4().hex
+    options = [str(raw), mode if memory else "none", capture_id, tile_detail]
+    if sync:
+        options.append("sync")
+    env = {
+        **os.environ,
+        "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id,
+        "SIMPLER_WSE_CAPTURE_DIR": str(directory.resolve()),
+        "SIMPLER_WSE_CAPTURE_MEMORY": "1" if memory else "0",
+    }
+    # A failing workload can close its Worker and write a valid footer. Keep its
+    # raw evidence, but do not promote that prefix to a completed run.
+    pending = _launch_marker(directory)
+    receipt = {"capture_id": capture_id, "memory_capture": memory, "sync_capture": sync}
+    try:
+        with pending.open("x", encoding="utf-8") as marker:
+            json.dump(receipt, marker)
+    except FileExistsError as exc:
+        raise ValueError("choose a fresh output directory for a new capture") from exc
+    outputs = (
+        RAW,
+        RESOLVED,
+        SUMMARY,
+        RUN,
+        PENDING,
+        "chip_swimlane_records.json",
+        "merged_swimlane.json",
+        "calendar.json",
+        "wse_sram.json",
+        "wse_events.jsonl",
+        "wse_memory_report.html",
+        "wse_gm_layout.json",
+        "wse_swimlanes.html",
+    )
+    if (
+        any(os.path.lexists(directory / name) for name in outputs)
+        or any(directory.glob(RAW + ".*"))
+        or any(directory.glob("rank*/d*/dispatch_identity.json"))
+    ):
+        pending.unlink()
+        raise ValueError("choose a fresh output directory for a new capture")
+    try:
+        # drrun registers clients by executable and PID. Separate namespaces can reuse both.
+        with tempfile.TemporaryDirectory(prefix="wse-drrun-") as registration:
+            env["DYNAMORIO_CONFIGDIR"] = registration
+            subprocess.run(
+                [
+                    drrun,
+                    "-no_follow_children",
+                    "-max_bb_instrs",
+                    "48",
+                    "-disable_traces",
+                    "-c",
+                    str(client.resolve()),
+                    *options,
+                    "--",
+                    *command,
+                ],
+                env=env,
+                check=True,
+            )
+        _check_envelopes(_raw_streams(directory), receipt)
+    except (Exception, KeyboardInterrupt):
+        _write_json(directory / PENDING, receipt)
+        pending.unlink()
+        raise
+    _write_json(directory / RUN, receipt)
+    pending.unlink()
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [options] directory [-- command ...]")
     parser.add_argument(
         "--mode",
         choices=("all", "remote"),
@@ -552,37 +901,70 @@ def main():
         choices=("semantic", "operands", "tile_only"),
         help="summarize measured PTO operands (default), retain individual operands, or collect only PTO footprints",
     )
+    parser.add_argument(
+        "--task",
+        action="append",
+        type=int,
+        help="export PE memory and sync for this task from an existing recording (repeatable)",
+    )
+    parser.add_argument(
+        "--decode",
+        choices=("events", "summary", "none"),
+        default="events",
+        help="export all events (default), stream validated byte totals, or keep only the launch recording",
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, help="fresh projection directory (default: sibling <run>-task-ID or <run>-tasks)"
+    )
     parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")
     parser.add_argument("--client", type=Path, help="compiled WSE memory capture client")
-    parser.add_argument("directory", type=Path, help="capture directory")
-    parser.add_argument("command", nargs=argparse.REMAINDER, help="optional workload command")
-    args = parser.parse_args()
-    command = args.command
-    if command[:1] == ["--"]:
-        command = command[1:]
+    parser.add_argument(
+        "operands",
+        nargs=argparse.REMAINDER,
+        metavar="directory [-- command ...]",
+        help="capture directory and optional workload command",
+    )
+    args, command = _parse_workload(parser)
+    if command and args.task:
+        parser.error("--task selects tasks offline; pass an existing recording without a workload command")
+    if args.task and any(not 0 <= task < 2**32 for task in args.task):
+        parser.error("--task requires an unsigned 32-bit task ID")
+    if args.task and args.decode != "events":
+        parser.error("--task projects recorded events and requires --decode events")
+    if args.output_dir and not args.task:
+        parser.error("--output-dir requires offline --task selection")
     if command:
         if not args.client:
             parser.error("a workload command requires --client")
-        args.directory.mkdir(parents=True, exist_ok=True)
-        raw = (args.directory / RAW).resolve()
-        if raw.exists() or any(args.directory.glob(RAW + ".*")) or (args.directory / RESOLVED).exists():
-            parser.error("choose a fresh output directory for a new capture")
-        capture_id = uuid.uuid4().hex
-        options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]
-        if args.sync:
-            options.append("sync")
-        env = {**os.environ, "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id}
-        # Keep generated blocks within DynamoRIO's size bound when both sides of a word instruction are instrumented.
-        dbi = ["-max_bb_instrs", "48", "-disable_traces"] if args.sync else []
-        subprocess.run(
-            [args.drrun, "-no_follow_children", *dbi, "-c", str(args.client.resolve()), *options, "--", *command],
-            env=env,
-            check=True,
-        )
+        try:
+            launch_capture(
+                args.directory,
+                command,
+                drrun=args.drrun,
+                client=args.client,
+                memory=True,
+                sync=args.sync,
+                mode=args.mode or "all",
+                tile_detail=args.tile_detail or "semantic",
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.decode == "none":
+            print(args.directory)
+            return
     elif args.mode or args.tile_detail or args.sync:
         parser.error("capture options apply when launching a workload")
-    print(convert(args.directory))
+    elif args.decode == "none":
+        parser.error("--decode none requires a workload command")
+    print(
+        convert(
+            args.directory,
+            summary=args.decode == "summary",
+            projected=frozenset(args.task or ()),
+            output_dir=args.output_dir,
+        )
+    )
 
 
 if __name__ == "__main__":

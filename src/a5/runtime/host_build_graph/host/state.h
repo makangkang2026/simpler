@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #include "common/host_api.h"
 #include "runtime_status/error_codes.h"
@@ -52,7 +53,7 @@ inline void log_unsupported(int32_t total_tasks, const char *reason, int64_t tas
     );
 }
 
-struct GraphCalendarDefinition {
+struct CalendarGraphImage {
     const std::byte *image;
     uint32_t bytes;
     CalendarKey exact{};
@@ -62,7 +63,7 @@ struct GraphCalendarDefinition {
 /** The bind's Graph templates and invocations, gathered from the task table. */
 struct GraphInputs {
     std::vector<HostGraphTemplate> templates;
-    std::vector<GraphCalendarDefinition> definitions;
+    std::vector<CalendarGraphImage> graphs;
     std::vector<GraphInvocationInput> invocations;
     GraphLayoutInput layout{};
     uint64_t body_blocks{0};
@@ -71,11 +72,11 @@ struct GraphInputs {
 };
 
 /**
- * Build one template per Definition the GRAPH tasks name, reading the bind's
- * Definition staging block, and one invocation per GRAPH task.
+ * Build one template per Graph the GRAPH tasks name, reading the bind's
+ * Graph staging block, and one invocation per GRAPH task.
  *
  * Returns the status of the first template that failed, which is MALFORMED for
- * a Definition upstream would refuse and UNSUPPORTED for a body percounter does
+ * a Graph upstream would refuse and UNSUPPORTED for a body percounter does
  * not run. `failed_task_id` is then the GRAPH task that named it.
  */
 inline TemplateResult gather_graph_inputs(
@@ -84,36 +85,35 @@ inline TemplateResult gather_graph_inputs(
 ) {
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
-    std::map<uint32_t, uint32_t> template_of_definition;
-    std::unordered_map<uint64_t, uint64_t> shared_output_high_water;
+    std::map<uint32_t, uint32_t> template_by_image_offset;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         if (slot.task_kind != TaskKind::GRAPH) continue;
         if (!view.valid()) {
             void *staging = nullptr;
             size_t staging_bytes = 0;
-            api->get_graph_definition_staging(&staging, &staging_bytes);
+            api->get_graph_staging(&staging, &staging_bytes);
             if (staging == nullptr || staging_bytes > UINT32_MAX) {
                 *failed_task_id = task_id;
-                return TemplateResult{TemplateStatus::MALFORMED, "the Definition staging block is unavailable", -1};
+                return TemplateResult{TemplateStatus::MALFORMED, "the Graph staging block is unavailable", -1};
             }
             view = GraphImageView{static_cast<const std::byte *>(staging), static_cast<uint32_t>(staging_bytes)};
         }
-        const uint32_t definition_offset = slot.to_descriptor().graph_definition_offset;
-        auto found = template_of_definition.find(definition_offset);
-        if (found == template_of_definition.end()) {
-            GraphImageValue definition{};
-            if (!graph_definition_decode_framed(view, definition_offset, &definition)) {
+        const uint32_t graph_image_offset = slot.to_descriptor().graph_image_offset;
+        auto found = template_by_image_offset.find(graph_image_offset);
+        if (found == template_by_image_offset.end()) {
+            GraphImageValue recorded_graph{};
+            if (!graph_image_decode_framed(view, graph_image_offset, &recorded_graph)) {
                 *failed_task_id = task_id;
-                return TemplateResult{TemplateStatus::MALFORMED, "the Definition framing is invalid", -1};
+                return TemplateResult{TemplateStatus::MALFORMED, "the Graph framing is invalid", -1};
             }
             HostGraphTemplate tmpl{};
-            const TemplateResult built = read_graph_template(view, definition, worker_count, &tmpl);
+            const TemplateResult built = read_graph_template(view, recorded_graph, worker_count, &tmpl);
             if (built.status != TemplateStatus::OK) {
                 *failed_task_id = task_id;
                 return built;
             }
-            for (int32_t i = 0; i < definition.definition.task_count; ++i) {
+            for (int32_t i = 0; i < recorded_graph.graph.task_count; ++i) {
                 const auto &task = tmpl.tasks[static_cast<size_t>(i)];
                 *failed_task_id = task_id;
                 for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
@@ -122,26 +122,17 @@ inline TemplateResult gather_graph_inputs(
                         return TemplateResult{TemplateStatus::MALFORMED, "a body kernel is unregistered", i};
                 }
             }
-            out->definitions.push_back({view.section + definition_offset, definition.definition.total_bytes});
+            out->graphs.push_back({view.section + graph_image_offset, recorded_graph.graph.total_bytes});
             out->section = view.section;
-            out->section_bytes = std::max(out->section_bytes, definition_offset + definition.definition.total_bytes);
+            out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
             out->templates.push_back(std::move(tmpl));
-            found = template_of_definition.emplace(definition_offset, out->templates.size() - 1).first;
+            found = template_by_image_offset.emplace(graph_image_offset, out->templates.size() - 1).first;
         }
         const HostGraphTemplate &tmpl = out->templates[found->second];
-        const auto &desc = slot.to_descriptor();
-        const uint64_t output_base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
-        const uint64_t output_end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
-        uint64_t shared_observe_bytes = 0;
-        if (output_end > output_base && tmpl.required_heap != 0) {
-            uint64_t &high_water = shared_output_high_water[output_base];
-            shared_observe_bytes = std::min(high_water, tmpl.required_heap);
-            high_water = std::max(high_water, tmpl.required_heap);
-        }
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second, shared_observe_bytes});
+        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -193,16 +184,30 @@ inline bool validate_graph_config_structures(
     return true;
 }
 
+inline int checked_urma_bindings_layout(
+    uint64_t calendar_end, size_t domain_count, uint64_t *bindings_offset_out, uint64_t *calendar_end_out
+) {
+    if (bindings_offset_out == nullptr || calendar_end_out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *bindings_offset_out = 0;
+    *calendar_end_out = calendar_end;
+    if (domain_count == 0) return 0;
+    constexpr uint64_t mask = alignof(UrmaRunBinding) - 1;
+    if (calendar_end > SIZE_MAX - mask || domain_count > UINT32_MAX) return PTO_RUNTIME_ERR_INTERNAL;
+    const uint64_t bindings_offset = (calendar_end + mask) & ~mask;
+    if (domain_count > (SIZE_MAX - bindings_offset) / sizeof(UrmaRunBinding)) return PTO_RUNTIME_ERR_INTERNAL;
+    *bindings_offset_out = bindings_offset;
+    *calendar_end_out = bindings_offset + static_cast<uint64_t>(domain_count) * sizeof(UrmaRunBinding);
+    return 0;
+}
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm,
-    const std::vector<uint8_t> &task_observe_cache = {}
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm, bool enable_peer_hints
 ) {
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
-    const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
     for (int64_t id : inline_completed_task_ids)
@@ -245,7 +250,6 @@ inline int publish_calendar_state(
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
         input.inline_completed = inline_completed[t];
-        input.observe_cache = t < task_observe_cache.size() && task_observe_cache[t] != 0;
         if (input.graph_invocation >= 0) {
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
@@ -255,6 +259,8 @@ inline int publish_calendar_state(
         } else if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
+            input.may_defer = slot.may_defer;
+            input.barrier_resources_available = graph.invocations.empty();
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -266,7 +272,7 @@ inline int publish_calendar_state(
             input.block_num = slot.logical_block_num;
             input.is_mix = placement == TaskPlacement::MIX;
             input.subtask_count = __builtin_popcount(active_mask);
-            if (input.active_mask != 0)
+            if (input.may_defer && input.active_mask != 0)
                 defer_rows += uint64_t{static_cast<uint32_t>(input.block_num)} * input.subtask_count;
             mix_task_count += input.is_mix;
             block_total += static_cast<uint64_t>(input.block_num);
@@ -311,6 +317,9 @@ inline int publish_calendar_state(
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
+    for (auto &phase : phases)
+        phase.allow_cross_group_handoffs = !simulated;
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
             api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
@@ -338,7 +347,7 @@ inline int publish_calendar_state(
             CalendarKey key;
             if (phase.invocation < 0) {
                 if (!outer_signature_id) {
-                    auto signature = make_calendar_key(*runtime, inputs, task_metadata);
+                    auto signature = make_calendar_key(*runtime, inputs, task_metadata, enable_peer_hints);
                     const std::lock_guard<std::mutex> lock(cache->mutex);
                     auto &signatures = cache->outer_signatures;
                     outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
@@ -351,28 +360,29 @@ inline int publish_calendar_state(
                 }
             } else {
                 const auto &invocation = graph.invocations[phase.invocation];
-                auto &definition = graph.definitions[invocation.template_index];
+                auto &recorded_graph = graph.graphs[invocation.template_index];
                 const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
                 if (hint != calendar_hints.end() && hint->second.calendar_hash.has_value()) {
                     const auto calendar_hash = *hint->second.calendar_hash;
-                    if (definition.signature.empty())
-                        definition.signature =
+                    if (recorded_graph.signature.empty())
+                        recorded_graph.signature =
                             make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
-                    key = make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, definition.signature);
+                    key =
+                        make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, recorded_graph.signature);
                 } else {
-                    if (definition.exact.empty()) {
-                        definition.exact.resize((definition.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-                        std::memcpy(definition.exact.data(), definition.image, definition.bytes);
-                        definition.exact.front() = 0;  // The Definition starts with its bind-local graph_key.
+                    if (recorded_graph.exact.empty()) {
+                        recorded_graph.exact.resize((recorded_graph.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                        std::memcpy(recorded_graph.exact.data(), recorded_graph.image, recorded_graph.bytes);
+                        recorded_graph.exact.front() = 0;  // The Graph image starts with its bind-local graph_key.
                     }
                     const auto &payload =
                         host_sm_handle.header->tasks.get_slot_state_by_task_id(invocation.shell_task_id).to_payload();
                     key = {
                         static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), static_cast<uint64_t>(worker_count),
-                        definition.exact.size(), static_cast<uint64_t>(payload.scalar_count),
+                        recorded_graph.exact.size(), static_cast<uint64_t>(payload.scalar_count),
                         static_cast<uint64_t>(payload.tensor_count)
                     };
-                    key.insert(key.end(), definition.exact.begin(), definition.exact.end());
+                    key.insert(key.end(), recorded_graph.exact.begin(), recorded_graph.exact.end());
                     append_calendar_argument_key(
                         key, payload.scalar_count, payload.tensor_count,
                         [&](int32_t i) {
@@ -383,9 +393,6 @@ inline int publish_calendar_state(
                         }
                     );
                 }
-                // Calendar rows use the effective observation flags after both parameter
-                // binding and shared Graph output reuse have been accounted for.
-                append_graph_observation_key(key, phase.tasks);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());
@@ -404,12 +411,24 @@ inline int publish_calendar_state(
                 }
             }
             auto initial = std::make_shared<CalendarPlan>();
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get())) break;
+            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            if (!build_static_calendar(
+                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
+                ))
+                break;
+            if (whole_calendar) {
+                using namespace range_calendar_detail;
+                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared, enable_peer_hints)) break;
+                initial->prepared = std::move(prepared);
+            }
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
             sample->cluster_count = cluster_count;
-            sample->allow_fused_fanins = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            sample->allow_fused_fanins = whole_calendar;
+            sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
+            sample->enable_peer_hints = enable_peer_hints;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
             cache->training.insert_or_assign(sample->key, initial);
@@ -499,8 +518,7 @@ inline int publish_calendar_state(
     }
 
     if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    const auto address_space = std::strcmp(get_platform(), "a5sim") == 0 ? SchedulerCallableAddressSpace::HOST :
-                                                                           SchedulerCallableAddressSpace::DEVICE;
+    const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
     const auto image_address = [&](const void *address, uint64_t bytes, uint64_t &device_address) {
@@ -551,7 +569,7 @@ inline int publish_calendar_state(
         uint32_t source = 0;
         uint64_t base = 0;
         if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
-            LOG_ERROR("A5 HBG calendar: failed to publish %u Graph Definition bytes", graph.section_bytes);
+            LOG_ERROR("A5 HBG calendar: failed to publish %u recorded Graph bytes", graph.section_bytes);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
@@ -559,7 +577,7 @@ inline int publish_calendar_state(
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->calendar_offset = calendar_offset - layout.control_offset;
-        control->image_bytes = allocation_size;
+        control->image_bytes = allocation_size - layout.control_offset;
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
@@ -594,9 +612,10 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u",
+            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u completion_barriers=%u "
+            "has_deferred_tasks=%u",
             calendar.peer_single_waits, calendar.peer_double_waits, calendar.peer_spmd_edges,
-            calendar.peer_spmd_wait_rows
+            calendar.peer_spmd_wait_rows, calendar.barrier_count, calendar_header.has_deferred_tasks
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)

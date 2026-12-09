@@ -33,7 +33,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import IntEnum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -85,6 +85,11 @@ def dump_args_level(mode) -> int:
         return DUMP_ARGS_MODES[mode]
     except KeyError:
         raise ValueError(f"unknown --dump-args mode {mode!r} (expected one of {', '.join(DUMP_ARGS_MODES)})") from None
+
+
+def add_wse_trace_options(add):
+    add("--enable-memory-trace", action="store_true", help="Record wsesim data accesses")
+    add("--enable-sync-trace", action="store_true", help="Record wsesim kernel synchronization SRAM accesses")
 
 
 def _validate_diagnostic_flags(*, chip_swimlane: int, swimlane_overhead: bool) -> None:
@@ -168,7 +173,7 @@ def standalone_pytest_options(request) -> dict:
     return {
         "rounds": getoption("--rounds", default=1),
         "skip_golden": getoption("--skip-golden", default=False),
-        "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0),
+        "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0) or 0,
         "dump_args": dump_args_level(getoption("--dump-args", default="off")),
         "enable_pmu": getoption("--enable-pmu", default=0),
         "enable_dep_gen": getoption("--enable-dep-gen", default=False),
@@ -632,6 +637,15 @@ class ChildMemoryTaskArgs:
         self.tensors = {}
         self.directions = {}
 
+    @cached_property
+    def _memory(self):
+        from simpler.device_memory import FixedDeviceMemory  # noqa: PLC0415
+
+        memory = self.worker.device_memory()
+        if isinstance(memory, FixedDeviceMemory):
+            raise NotImplementedError("child_memory requires dynamically allocated device memory")
+        return memory
+
     def add(self, name, host, direction):
         from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
 
@@ -649,14 +663,14 @@ class ChildMemoryTaskArgs:
             # it on the ordinary host-memory path, so `build_args` callers must
             # reconcile their own argument list -- see the count check there.
             return
-        buf = self.worker.malloc(size)
+        buf = self._memory.malloc(size)
         try:
             if direction != D.OUT:
                 self.worker.copy_to(buf, host)
             tensor = buf.tensor(tuple(host.shape), int(torch_dtype_to_datatype(host.dtype).value))
         except BaseException:
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- preserve the construction failure
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
             raise
@@ -698,7 +712,7 @@ class ChildMemoryTaskArgs:
         while self.buffers:
             _, buf = self.buffers.popitem()
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- attempt all frees, preserve the test result
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
 
@@ -1673,6 +1687,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     enable_dep_gen,
     enable_scope_stats,
     enable_swimlane_overhead=False,
+    capture_dir=None,
 ):
     """Execute a pre-filtered list of cases for one class (layers 5-6).
 
@@ -1685,7 +1700,8 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
     framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
     diagnostics_on = framework_diagnostics and (
-        enable_chip_swimlane
+        capture_dir
+        or enable_chip_swimlane
         or enable_dump_args
         or enable_pmu
         or enable_dep_gen
@@ -1698,7 +1714,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
         # any diagnostic flag is on; CallConfig::validate() throws otherwise.
         # scope_stats writes below the per-case output prefix, so it uses the
         # same output-prefix allocation as the other diagnostics.
-        prefix = build_output_prefix(case_label) if diagnostics_on else Path("")
+        prefix = capture_dir or (build_output_prefix(case_label) if diagnostics_on else Path(""))
         try:
             cls_inst._run_and_validate(
                 worker,
@@ -1728,7 +1744,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                     case_label,
                     prefix,
                     callable_spec=callable_spec,
-                    chip_swimlane=enable_chip_swimlane,
+                    chip_swimlane=0 if capture_dir else enable_chip_swimlane,
                     dep_gen=enable_dep_gen,
                     scope_stats=enable_scope_stats,
                     swimlane_overhead=enable_swimlane_overhead,
@@ -2440,7 +2456,7 @@ class SceneTestCase:
         """Return the multi-round-safe chip-swimlane level for extension hooks."""
         return effective_diagnostic_options(
             request.config.getoption("--rounds", default=1),
-            chip_swimlane=request.config.getoption("--enable-chip-swimlane", default=0),
+            chip_swimlane=request.config.getoption("--enable-chip-swimlane", default=0) or 0,
             dump_args=0,
             pmu=0,
             dep_gen=False,
@@ -2480,7 +2496,7 @@ class SceneTestCase:
 
         rounds = request.config.getoption("--rounds", default=1)
         skip_golden = request.config.getoption("--skip-golden", default=False)
-        enable_chip_swimlane = request.config.getoption("--enable-chip-swimlane", default=0)
+        enable_chip_swimlane = request.config.getoption("--enable-chip-swimlane", default=0) or 0
         enable_dump_args = dump_args_level(request.config.getoption("--dump-args", default="off"))
         enable_pmu = request.config.getoption("--enable-pmu", default=0)
         enable_dep_gen = request.config.getoption("--enable-dep-gen", default=False)
@@ -2502,6 +2518,13 @@ class SceneTestCase:
         enable_scope_stats = diagnostics.scope_stats
         enable_swimlane_overhead = diagnostics.swimlane_overhead
 
+        capture_dir = None
+        if request.config.getoption("--enable-memory-trace", False) or request.config.getoption(
+            "--enable-sync-trace", False
+        ):
+            from .tools.wse.runner import capture_directory  # noqa: PLC0415
+
+            capture_dir = capture_directory()
         callable_obj = self.build_callable(st_platform)
         sub_handles = getattr(type(self), "_st_sub_handles", {})
         # For L3, use registered chip handles instead of raw ChipCallable
@@ -2524,6 +2547,7 @@ class SceneTestCase:
             enable_dep_gen=enable_dep_gen,
             enable_scope_stats=enable_scope_stats,
             enable_swimlane_overhead=enable_swimlane_overhead,
+            capture_dir=capture_dir,
         )
 
     def _matching_cases(self, st_platform, request):
@@ -2594,6 +2618,7 @@ class SceneTestCase:
         )
         parser.add_argument("--rounds", type=int, default=1, help="Run each case N times (default: 1)")
         parser.add_argument("--skip-golden", action="store_true", help="Skip golden comparison (benchmark mode)")
+        add_wse_trace_options(parser.add_argument)
         parser.add_argument(
             "--enable-chip-swimlane",
             nargs="?",
@@ -2686,6 +2711,8 @@ class SceneTestCase:
             help=f"Simpler logger level (debug/info/timing/warn/error/null; default {DEFAULT_LOG_LEVEL})",
         )
         args = parser.parse_args()
+        if (args.enable_memory_trace or args.enable_sync_trace) and args.platform != "wsesim":
+            parser.error("--enable-memory-trace and --enable-sync-trace require --platform wsesim")
         configure_logging(args.log_level)
 
         # Match the per-test kernel/orchestration compile to the runtime's
@@ -2713,7 +2740,7 @@ class SceneTestCase:
         # combination costs no clone.
         try:
             diagnostics = effective_diagnostic_options(
-                args.rounds,
+                1 if args.enable_memory_trace or args.enable_sync_trace else args.rounds,
                 chip_swimlane=args.enable_chip_swimlane,
                 dump_args=args.dump_args,
                 pmu=args.enable_pmu,
@@ -2804,6 +2831,15 @@ class SceneTestCase:
                 ok = _dispatch_test_phases_standalone(module_name, selected_by_cls, args)
                 sys.exit(0 if ok else 1)
 
+        capture_dir = None
+        if args.enable_memory_trace or args.enable_sync_trace:
+            from .tools.wse.runner import capture_directory, capture_standalone_cases  # noqa: PLC0415
+
+            capture_dir = capture_directory()
+            if capture_dir is None:
+                capture_standalone_cases(module, selected, args)
+                return
+
         # ----- Inline execution (single group or child mode) -----
         by_rt_level = _standalone_worker_groups(selected_by_cls)
 
@@ -2846,6 +2882,7 @@ class SceneTestCase:
                                 enable_dep_gen=args.enable_dep_gen,
                                 enable_scope_stats=args.enable_scope_stats,
                                 enable_swimlane_overhead=args.enable_swimlane_overhead,
+                                capture_dir=capture_dir,
                             )
                             print(f"  {label} PASSED")
                         except Exception as e:  # noqa: BLE001
@@ -2857,6 +2894,13 @@ class SceneTestCase:
                 worker.close()
 
         sys.exit(0 if ok else 1)
+
+
+def _print_capture_paths(args, result):
+    if args.platform == "wsesim" and (args.enable_memory_trace or args.enable_sync_trace):
+        for line in result.output.splitlines():
+            if line.startswith("WSE DFX: "):
+                print(line, flush=True)
 
 
 def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noqa: PLR0912 -- L3 + L2 phases + chunking + fail-fast
@@ -2875,6 +2919,8 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
     script = os.path.abspath(getattr(module, "__file__", sys.argv[0]))
 
     common = ["-p", args.platform, "--manual", args.manual, "--log-level", args.log_level]
+    if args.exitfirst:
+        common.append("--exitfirst")
     if args.sanitizer != "none":
         common += ["--sanitizer", args.sanitizer]
     if args.rounds != 1:
@@ -2883,6 +2929,11 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         common.append("--skip-golden")
     if args.enable_chip_swimlane:
         common += ["--enable-chip-swimlane", str(args.enable_chip_swimlane)]
+    if args.platform == "wsesim":
+        if args.enable_memory_trace:
+            common.append("--enable-memory-trace")
+        if args.enable_sync_trace:
+            common.append("--enable-sync-trace")
     if args.dump_args:
         common += ["--dump-args", str(args.dump_args)]
     if args.enable_pmu:
@@ -2937,6 +2988,7 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         )
 
         def _on_done(res):
+            _print_capture_paths(args, res)
             tag = "PASSED" if res.returncode == 0 else f"FAILED (rc={res.returncode})"
             print(f"  {res.label}: {tag} on devices {res.device_ids}", flush=True)
 
@@ -3030,6 +3082,7 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         # Use the same scheduler: pool=device_ids, fail_fast=exitfirst. This
         # gives us automatic parallelism + SIGTERM on fail-fast.
         def _on_l2_done(res):
+            _print_capture_paths(args, res)
             tag = "PASSED" if res.returncode == 0 else f"FAILED (rc={res.returncode})"
             print(f"  {res.label}: {tag}", flush=True)
 
@@ -3122,6 +3175,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         device_ids = list(range(args.device, args.device + max_devices))
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,

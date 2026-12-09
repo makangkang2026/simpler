@@ -22,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from _task_interface import CallConfig, RuntimeEnv, _ChipWorker  # pyright: ignore[reportMissingImports]
@@ -769,6 +770,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     depth = request.param
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         num_sub_workers=0,
         platform="a2a3sim",
@@ -825,6 +827,7 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         num_sub_workers=0,
         platform="a2a3sim",
@@ -1857,7 +1860,8 @@ class TestWorkerNativeChip:
         worker.init()
         impl = worker._chip_worker
         assert impl is not None
-        backing = worker.malloc(16)
+        memory = worker.device_memory()
+        backing = memory.malloc(16)
         payload = bytearray(b"0123456789abcdef")
         worker.copy_to(backing, payload)
         args = TaskArgs()
@@ -1902,7 +1906,7 @@ class TestWorkerNativeChip:
                 worker.copy_from(result, backing)
                 assert result == payload
                 assert not worker._abandoned_run_handles and worker._ordered_cleanup_error is None
-                worker.free(backing)
+                memory.free(backing)
                 assert worker._child_alloc.get(backing.identity) is None
             else:
                 before = control.test_memory_calls()
@@ -1912,7 +1916,7 @@ class TestWorkerNativeChip:
                 assert worker._abandoned_run_handles == [run] and run._keepalive
                 # The unproven run keeps its touched identity, so the L2 in-flight guard refuses first.
                 with pytest.raises(RuntimeError, match="in-flight L2 run"):
-                    worker.free(backing)
+                    memory.free(backing)
                 assert worker._child_alloc.get(backing.identity) is not None
                 with pytest.raises(RuntimeError, match="device teardown failed.*-77"):
                     worker.close()
@@ -2039,13 +2043,14 @@ class TestWorkerNativeChip:
             assert observer.test_registrations() == registered + 1
             alias = owner.register(target)
             assert observer.test_registrations() == registered + 1
-            backing = owner.malloc(16)
+            memory = owner.device_memory()
+            backing = memory.malloc(16)
             data = bytearray(b"0123456789abcdef")
             owner.copy_to(backing, data)
             output = bytearray(16)
             owner.copy_from(output, backing)
             assert output == data
-            owner.free(backing)
+            memory.free(backing)
             source = Buffer.wrap(address=0x8000, nbytes=64, location=owner.device_location)
             source.close()
             owner.unregister(alias)
@@ -2125,12 +2130,13 @@ class TestPublicWorkerBorrowed:
             sdma_warmup_path=Path("/unread/sdma_warmup_kernel.o"),
         )
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
+        workspace_options: dict[str, Any] = {"workspace_budget_bytes": budget} if budget else {}
         worker = Worker(
             level=2,
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            **({"workspace_budget_bytes": budget} if budget else {}),
+            **workspace_options,
         )
         try:
             target = ChipCallable.build(
@@ -2733,11 +2739,12 @@ class TestChipWorkerBorrowedInit:
         owner = Worker(level=2)
         owner._chip_worker = chip._impl
         owner._lifecycle = _Lifecycle.READY
-        backing = owner.malloc(16)
+        memory = owner.device_memory()
+        backing = memory.malloc(16)
         host = bytearray(b"0123456789abcdef")
         operations = {
-            "malloc": lambda: owner.malloc(16),
-            "free": lambda: owner.free(backing),
+            "malloc": lambda: memory.malloc(16),
+            "free": lambda: memory.free(backing),
             "copy_to": lambda: owner.copy_to(backing, host),
             "copy_from": lambda: owner.copy_from(host, backing),
             "create_buffer": lambda: owner.create_buffer(16),
@@ -2757,11 +2764,11 @@ class TestChipWorkerBorrowedInit:
             if operation in ("malloc", "create_buffer"):
                 assert isinstance(result, Buffer)
                 if operation == "malloc":
-                    owner.free(result)
+                    memory.free(result)
                 else:
                     owner.release_buffer(result)
             if operation != "free":
-                owner.free(backing)
+                memory.free(backing)
             assert not owner._child_alloc
         finally:
             observer.test_validation(0)

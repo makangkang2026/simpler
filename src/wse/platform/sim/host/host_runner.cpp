@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <filesystem>
 #include <future>
 #include <system_error>
 #include <chrono>
@@ -98,6 +99,11 @@ bool create_temp_so_file(const std::string &path_template, const uint8_t *data, 
 // WseHostRunner Implementation
 // =============================================================================
 
+// Binary tracers bind Tile probes only in PE kernels accepted by this runtime.
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_register_kernel(const void *entry) {
+    asm volatile("" : : "r"(entry) : "memory");
+}
+
 bool WseHostRunner::try_acquire_native_run(
     const void *owner, const NativeRunIdentity &identity, WseLaunchPermit *permit
 ) {
@@ -147,7 +153,7 @@ WseHostRunner::RunResourceStaging WseHostRunner::build_run_resources(size_t gran
     RunResourceStaging staged;
     staged.retained_temp_addrs = RunResourceSlots<void *>::build(granted);
     staged.retained_temp_sizes = RunResourceSlots<size_t>::build(granted);
-    staged.graph_definition_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
+    staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
     staged.scheduler_state_storage = RunResourceSlots<RetainedSchedulerStorage>::build(granted);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
@@ -167,7 +173,7 @@ WseHostRunner::RunResourceStaging WseHostRunner::build_run_resources(size_t gran
 void WseHostRunner::commit_run_resources(size_t granted, RunResourceStaging &&staged) noexcept {
     retained_temp_addrs_.commit(std::move(staged.retained_temp_addrs));
     retained_temp_sizes_.commit(std::move(staged.retained_temp_sizes));
-    graph_definition_staging_.commit(std::move(staged.graph_definition_staging));
+    graph_staging_.commit(std::move(staged.graph_staging));
     scheduler_state_storage_.commit(std::move(staged.scheduler_state_storage));
     orchestration_scratch_.commit(std::move(staged.orchestration_scratch));
     sm_mirrors_.commit(std::move(staged.sm_mirrors));
@@ -550,14 +556,13 @@ void WseHostRunner::set_retained_temp_buffer(uint32_t pipeline_slot, void *addr,
 int WseHostRunner::acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out) {
     if (staging_out == nullptr) return -1;
     *staging_out = nullptr;
-    if (pipeline_slot >= graph_definition_staging_.size() || bytes == 0 || alignment == 0 ||
-        (alignment & (alignment - 1)) != 0) {
+    if (pipeline_slot >= graph_staging_.size() || bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
         return -1;
     }
     // A byte vector's storage is aligned for every type with fundamental
-    // alignment, which is what a Definition section asks for.
+    // alignment, which is what a Graph section asks for.
     if (alignment > alignof(std::max_align_t)) return -1;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     // Grow-only and content-preserving: the recorders' objects are already in
     // this block's prefix at the offsets they claimed.
     if (staging.size() < bytes) staging.resize(bytes);
@@ -571,9 +576,9 @@ int WseHostRunner::publish_graph_section(
     if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::None);
     if (base_out != nullptr) *base_out = 0;
     if (bytes == nullptr || length == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (pipeline_slot >= graph_definition_staging_.size()) return PTO_RUNTIME_ERR_INTERNAL;
+    if (pipeline_slot >= graph_staging_.size()) return PTO_RUNTIME_ERR_INTERNAL;
     if (length > UINT32_MAX) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    std::vector<std::byte> &snapshot = graph_definition_staging_[pipeline_slot].snapshot;
+    std::vector<std::byte> &snapshot = graph_staging_[pipeline_slot].snapshot;
     if (snapshot.size() < length) snapshot.resize(length);
     std::memcpy(snapshot.data(), bytes, length);
     if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::HostSnapshot);
@@ -581,11 +586,11 @@ int WseHostRunner::publish_graph_section(
     return 0;
 }
 
-void WseHostRunner::get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
+void WseHostRunner::get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
-    if (pipeline_slot >= graph_definition_staging_.size()) return;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    if (pipeline_slot >= graph_staging_.size()) return;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     if (staging.empty()) return;
     if (addr != nullptr) *addr = staging.data();
     if (size != nullptr) *size = staging.size();
@@ -662,8 +667,8 @@ void WseHostRunner::release_sm_mirrors() {
     }
 }
 
-void WseHostRunner::release_graph_definition_staging() {
-    for (RetainedGraphStaging &staging : graph_definition_staging_) {
+void WseHostRunner::release_graph_staging() {
+    for (RetainedGraphStaging &staging : graph_staging_) {
         staging.bytes.clear();
         staging.bytes.shrink_to_fit();
         staging.snapshot.clear();
@@ -1335,8 +1340,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
     });
     std::memcpy(scratch, callable, layout.total_size);
 
-    // Per-child dlopen + dlsym kernel_entry + register pto-sim hooks, then
-    // patch the child's resolved_addr_ to the function pointer.
+    // Resolve each child's native PE entry before publishing the callable.
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const uint32_t off = callable->child_offset(i);
         auto *child_in_scratch = reinterpret_cast<CoreCallable *>(scratch + layout.header_size + off);
@@ -1352,16 +1356,28 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             return 0;
         }
 
+        auto unlink_image = RAIIScopeGuard([&]() {
+            std::remove(tmpfile.c_str());
+        });
         void *handle = dlopen(tmpfile.c_str(), RTLD_NOW | RTLD_LOCAL);
-        std::remove(tmpfile.c_str());
         if (!handle) {
             LOG_ERROR("dlopen failed for child kernel #%d: %s", i, dlerror());
             return 0;
         }
         dlopen_handles.push_back(handle);
 
+        // dlsym(handle, ...) also searches dependencies. Admit only symbols defined by this child image.
+        auto image_symbol = [&](const char *name) -> void * {
+            void *symbol = dlsym(handle, name);
+            Dl_info origin{};
+            std::error_code ec;
+            return symbol && dladdr(symbol, &origin) && origin.dli_fname &&
+                           std::filesystem::equivalent(tmpfile, origin.dli_fname, ec) ?
+                       symbol :
+                       nullptr;
+        };
         const char *expected_family = cpu_sim_target_family();
-        auto query_target = reinterpret_cast<const char *(*)()>(dlsym(handle, "simpler_cpu_sim_target"));
+        auto query_target = reinterpret_cast<const char *(*)()>(image_symbol("simpler_cpu_sim_target"));
         if (query_target == nullptr) {
             LOG_ERROR("Child kernel #%d has no CPU simulator target metadata; rebuild it for this platform", i);
             return 0;
@@ -1377,20 +1393,16 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             return 0;
         }
 
-        void *func = dlsym(handle, "kernel_entry");
+        using Kernel = void (*)(int64_t *);
+        auto body = reinterpret_cast<Kernel>(image_symbol("kernel_entry"));
+        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel"));
+        auto func = body && bind ? bind(body) : nullptr;
         if (!func) {
-            LOG_ERROR("dlsym failed for child kernel #%d 'kernel_entry': %s", i, dlerror());
+            LOG_ERROR("Child kernel #%d lacks its LINX PE entry or kernel body; rebuild it for wsesim", i);
             return 0;
         }
 
-        auto register_hooks = reinterpret_cast<void (*)(void *, void *)>(dlsym(handle, "pto_sim_register_hooks"));
-        if (register_hooks != nullptr) {
-            register_hooks(
-                reinterpret_cast<void *>(pto_sim_get_subblock_id),
-                reinterpret_cast<void *>(pto_sim_get_pipe_shared_state)
-            );
-        }
-
+        wse_memory_register_kernel(reinterpret_cast<const void *>(func));
         child_in_scratch->set_resolved_addr(reinterpret_cast<uint64_t>(func));
     }
 

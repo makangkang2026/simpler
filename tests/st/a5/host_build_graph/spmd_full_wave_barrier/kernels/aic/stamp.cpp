@@ -8,17 +8,17 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
-#include "../../sim/operations/tile_ops.h"
 
-namespace wse {
-inline constexpr const char *OPERATION_BACKEND = "wse-temporary-fp32";
-using temporary::Layout;
-using temporary::TensorView;
-using temporary::Tile;
-using temporary::TLOAD;
-using temporary::TMATMUL;
-using temporary::TMATMUL_ACC;
-using temporary::TRELU;
-using temporary::TSTORE;
-}  // namespace wse
+#include <pto/pto-inst.hpp>
+
+#include "../stamp.h"
+#include "async_kernel_api.h"
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
+    using namespace full_wave_test;
+    if (args[1] == 0 && args[5] == static_cast<int32_t>(Scenario::AicDefer) && get_block_idx(args) == 0) {
+        auto ctx = get_async_ctx(args);
+        save_expected_notification_counter(ctx, output_words(args) + kSlotWords, kSideValue);
+    }
+    stamp_wave(args, 0);
+}

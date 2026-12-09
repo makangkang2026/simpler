@@ -177,7 +177,10 @@ its logical completion remains pending. The trace names the producer on
 the polling core's first poll, signal observation, and deferred DONE
 issue. At L2, DAG arrows from `deps.json` reach every visible consumer
 execution. The **Read row and wait for inputs** slice shows the recorded
-dependency sources from the same logical graph.
+dependency sources from the same logical graph. Rows that enter without a
+local rendezvous or an input wait still record row entry. Checking an
+already-settled deferred condition after a completion barrier does not create
+an input wait slice.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
@@ -598,7 +601,7 @@ field but render differently in Perfetto:
 | `early_dispatch` | outer | sched | blocks staged by speculative early-dispatch this pass |
 | `drain` | outer | sched | blocks staged by this thread's global sync-start drain pass |
 | `graph_localize` (Graph Init) | M initialization | sched | number of tasks in the Graph; covers shell initialization through topology validation |
-| `graph_prepare` | outer | sched | Graph Definition nodes expanded this pass |
+| `graph_prepare` | outer | sched | Recorded Graph sub-tasks materialized this pass |
 | `resolve` | inner (TMR) | TMR sched sub-lane | consumers visited after completion |
 | `resolution_intake` | P-thread outer (HBG) | HBG P sched lane | outer task slots examined in this intake pass |
 | `resolve_standalone` | P-thread outer (HBG); rendered as `resolve` | HBG P sched lane | completed SPSC slots |
@@ -743,9 +746,13 @@ python -m simpler_setup.tools.swimlane_converter \
 
 #### Graph lifecycle and standalone views
 
-A3 HBG Graph detail appears within **AICPU Scheduler**. `Graph Init` is the
-recorded instance-initialization interval on its actual thread. `Prepare &
-Publish` spans consecutive materialization slices for one Graph on one thread;
+A3 HBG Graph detail appears within **AICPU Scheduler**. Each `Graph Init`
+block shows one measured `graph_localize` interval, from shell initialization
+through topology validation. Its details identify the Graph by `(run_epoch,
+outer_task_id)`, the observed Graph index and the scheduler thread that
+recorded the interval.
+`Prepare & Publish` spans consecutive materialization slices for one Graph on
+one thread;
 its details retain slice counts and measured preparation/publication sums.
 The span includes gaps and does not represent continuous CPU utilization.
 A handoff to another Graph or another thread starts a separate span.
@@ -774,8 +781,22 @@ python -m simpler_setup.tools.trace_views merged_swimlane.json \
 
 `views/ChipSwimlane.json` contains device processes 2–4 and lifecycle process 6
 when present. A3 scheduler overhead counters are under process 2.
-`views/HostTrace.json` preserves the recorded Host input lanes.
-Host buffer details remain attachment inputs until `--chip-host-orch` is requested.
+`views/HostTrace.json` uses the recorded Host buffer operations when available,
+including their original phase names and real OS PID/TID. Detail projection
+requires a recorded Host clock origin; otherwise the captured Host input lanes
+remain available. Only unique matching operation projections are enriched, using
+phase, exact interval and the available OS actor, invocation and pipeline identity
+(including slot and generation). A source interval and a detail record must each
+be the other's only candidate. Ambiguous records remain on separate tracks.
+Existing annotations survive when the matching detail has no value for them.
+Recorded native launches appear as timestamp markers on a logical track for
+each observed (Host PID, slot ID). Repeated launches on a slot reuse its track.
+Unmatched Host intervals, track metadata and internal flows are retained. Host submissions and allocations remain in this
+view; they do not create AICPU Worker tracks. Scheduler labels identify observed
+M preparation, P dependency resolution and S dispatch/completion roles.
+Device Worker tracks are emitted for recorded device activity.
+`--chip-host-orch` explicitly adds the selected invocation's Host detail to the
+device view.
 Each view starts at its own zero, with the shared source mapping saved in
 `metadata.split_view`. Cross-view arrows are omitted; internal device flows
 retain their identity. This splitter accepts a single chip, not a merged
@@ -1043,9 +1064,8 @@ same lane structure — the directory form repeats it once per Rank under the
     ordinary task-named markers with `predicated_pass: false` in their Perfetto
     arguments. These 0.02 us pre-resolve markers represent one dependency-only
     completion entering `on_task_complete()` on AICPU N. It also carries
-    `alloc` bars
-    (from `alloc_tensors()` calls inline-completed by the dedicated
-    orchestrator on the last AICPU runtime thread).
+    `alloc` bars when `alloc_tensors()` is inline-completed by a device
+    orchestrator. HBG Host allocations remain in HostTrace.
     Both are activities the AICPU performs as a worker, so they
     share the same lane tier as AIC/AIV. When `deps.json` is joined,
     dependency arrows involving dummy/predicated-skip/alloc DAG nodes anchor on these

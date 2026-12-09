@@ -22,7 +22,7 @@ The Python mirror of ``simpler::hbg::SchedPhaseKind``
 (src/common/host_build_graph/sched_phase_kind.h). Both of this runtime's producers
 are covered, because both are this runtime:
 
-  AICPU scheduler (a2a3/wse) -- ``graph_prepare`` (bounded Definition expansion) and
+  AICPU scheduler (a2a3/wse) -- ``graph_prepare`` (bounded Graph materialization) and
       ``resolve_standalone``, which canonicalizes to ``resolve``.
   AICore scheduler (a5) -- ``bootstrap``, ``state_probe`` and
       ``idle``, plus ``dispatch`` / ``complete`` and detailed Scalar phases. Written by
@@ -199,7 +199,7 @@ PHASE_COLORS = {
     "drain": "cq_build_running",  # handle_drain_mode outer
     "drain_prepare": "cq_build_attempt_runnable",  # inner: cluster scan + build_payload
     "drain_publish": "cq_build_attempt_passed",  # inner: MMIO write_reg per subtask (the cohort launch)
-    "graph_prepare": "rail_animation",  # bounded Scheduler-side Definition expansion
+    "graph_prepare": "rail_animation",  # bounded Scheduler-side Graph materialization
     # Standalone on this runtime's dedicated P thread.
     "resolution_intake": "cq_build_running",
     "resolve": "vsync_highlight_color",  # on_task_complete: walk consumer list
@@ -232,7 +232,7 @@ PHASE_REPORT_LABELS = {
     "drain": "Drain (sync-start staging)",
     "state_probe": "StateProbe (Scheduler-local Dispatch Slot / Ready state)",
     "graph_localize": "Graph Init",
-    "graph_prepare": "GraphPrepare (Definition expansion)",
+    "graph_prepare": "GraphPrepare (Graph materialization)",
     "resolution_intake": "ResolutionIntake (outer task classification)",
     "resolve": "Resolve (completion/dependency resolution)",
 }
@@ -336,7 +336,21 @@ def scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_r
         has_resolution_work
         and not has_scheduler_work
         and (
-            "resolution_intake" in phases or has_standalone_resolve(records, nested_resolve_ids) or is_unassigned_thread
+            phases & {"resolution_intake", "async_poll", "dummy"}
+            or has_standalone_resolve(records, nested_resolve_ids)
+            or is_unassigned_thread
         )
     )
     return "resolution" if is_resolution_thread else "scheduler"
+
+
+def scheduler_role_label(records, assigned_thread_indices, thread_idx, nested_resolve_ids):
+    """Describe the AICPU role evidenced by the recorded phases and assignments."""
+    phases = {canonical_sched_phase(r.get("phase", "")) for r in records}
+    if phases & {"graph_localize", "graph_prepare", "graph_publish"}:
+        return "M: Graph preparation"
+    if scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_resolve_ids) == "resolution":
+        return "P: Dependency resolution"
+    if thread_idx in assigned_thread_indices or phases & {"dispatch", "complete", "early_dispatch", "drain"}:
+        return "S: Dispatch and completion"
+    return None

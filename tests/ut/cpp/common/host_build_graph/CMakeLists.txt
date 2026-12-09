@@ -133,7 +133,7 @@ endforeach()
 hbg_cases(
     test_hbg_graph_submit_failure.cpp
     test_hbg_heap_planner.cpp
-    test_hbg_graph_definition_arena.cpp
+    test_hbg_graph_image_arena.cpp
     test_hbg_graph_ed_qualification.cpp
     test_hbg_graph_recording_bounds.cpp
     # Calls the real calculate_output_layout, which comes with the orchestrator
@@ -185,8 +185,8 @@ hbg_case(test_hbg_bind_ledger.cpp
 if(TARGET test_a5_hbg_bind_ledger)
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
     target_sources(test_a5_hbg_bind_ledger PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/graph_validation.cpp
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/host/profiling.cpp)
 endif()
 
 # Which maker states the caller device buffers a run produces. a2a3's does; a5's makes no such
@@ -255,10 +255,10 @@ hbg_cases(
     ARCHS a2a3 ORCH
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
 
-# WSE consumes the same immutable Definition flag vocabulary through its Host parser.
-simpler_ut_add_target(NAME test_wse_hbg_graph_definition_flags
+# WSE consumes the same recorded Graph flags through its Host parser.
+simpler_ut_add_target(NAME test_wse_hbg_graph_image_flags
     ARCH wse RUNTIME host_build_graph TIER host
-    SOURCES test_wse_graph_definition_flags.cpp
+    SOURCES test_wse_graph_image_flags.cpp
         ${SIMPLER_SRC}/wse/runtime/host_build_graph/host/native_graph_plan.cpp
     INCLUDES ${SIMPLER_SRC}/wse/runtime/host_build_graph/host
         ${HBG_HOST_DIR}

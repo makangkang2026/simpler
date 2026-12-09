@@ -85,8 +85,9 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
         host_control = torch.zeros(_SIZE)
         device = None
         if storage == "child":
-            device = worker.malloc(control.nbytes)
-            cleanup.callback(worker.free, device)
+            memory = worker.device_memory()
+            device = memory.malloc(control.nbytes)
+            cleanup.callback(memory.free, device)
             worker.copy_to(device, control)
             control_arg = device.tensor((_SIZE,), DataType.FLOAT32)
         elif storage == "source":
@@ -146,6 +147,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
 @pytest.mark.platforms(["a2a3", "a5", "a2a3sim", "a5sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_chipworker_consumes_host_taskargs(st_platform, st_device_ids):
     with ExitStack() as cleanup:
         owner = mint_owner_instance_id()
