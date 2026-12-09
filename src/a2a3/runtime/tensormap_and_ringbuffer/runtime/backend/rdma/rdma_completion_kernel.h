@@ -65,10 +65,10 @@ inline __aicore__ bool fail_request(AsyncCtx &ctx) {
     return false;
 }
 
-template <bool Put, bool Defer = true, typename Scratch>
+template <bool Put, typename Scratch>
 inline __aicore__ bool submit_checked(
     AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratch, uint32_t sync_id,
-    pto::comm::AsyncSession *existing_session = nullptr, pto::comm::AsyncEvent *result = nullptr
+    pto::comm::AsyncSession *existing_session = nullptr
 ) {
     if (!async_ctx_is_deferred(ctx) || !ctx.task_token.is_valid() || ctx.completion_count == nullptr ||
         ctx.completion_entries == nullptr || ctx.completion_error_code == nullptr ||
@@ -154,11 +154,6 @@ inline __aicore__ bool submit_checked(
         reinterpret_cast<uint64_t>(record.addr) != cq.buffer + uint64_t(index & (cq.depth - 1)) * cq.stride ||
         record.expected != ((index & cq.depth) == 0 ? 1U : 0U))
         return fail_request(ctx);
-    if constexpr (!Defer) {
-        if (result == nullptr) return fail_request(ctx);
-        *result = event;
-        return true;
-    }
     const CompletionToken token{
         event.handle, 0, COMPLETION_ENGINE_ROCE, COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE, workspace.addr
     };

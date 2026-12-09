@@ -14,7 +14,7 @@
 
 namespace simpler::rdma {
 
-inline constexpr uint32_t kEventAdapterAbi = 1;
+inline constexpr uint32_t kEventAdapterAbi = 2;
 
 template <typename Scratch>
 inline __aicore__ auto native_scratch(Scratch &storage) {
@@ -27,35 +27,22 @@ inline __aicore__ auto native_scratch(Scratch &storage) {
     return scratch;
 }
 
-// This state lives on the issuing AIV's stack, shared by all sessions in that
-// invocation. Pending events reserve slab capacity without registering defer.
-struct TaskEvents {
-    AsyncCtx context;
-    uint32_t pending = 0;
-};
-
+// A defer-only session owns no completion progress. The submission helper
+// records every accepted request in the issuing task; AICPU observes it after FIN.
 struct Session {
     pto::comm::AsyncSession native;
-    TaskEvents *task = nullptr;
+    AsyncCtx context;
     __gm__ CommContext *domain = nullptr;
 };
 
-struct Event {
-    pto::comm::AsyncEvent native;
-    Session *session = nullptr;
-    bool pending = false;
-};
-
-inline __aicore__ TaskEvents task_events(__gm__ int64_t *raw_args) { return {get_async_ctx(raw_args), 0}; }
-
 template <typename Scratch>
-inline __aicore__ Session make_session(TaskEvents &task, __gm__ int64_t *raw_context, Scratch &scratch) {
+inline __aicore__ Session make_session(__gm__ int64_t *raw_args, __gm__ int64_t *raw_context, Scratch &scratch) {
     auto temporary = native_scratch(scratch);
     Session result{};
-    result.task = &task;
+    result.context = get_async_ctx(raw_args);
     result.domain = reinterpret_cast<__gm__ CommContext *>(raw_context);
-    if (result.domain == nullptr || !async_ctx_is_deferred(task.context)) {
-        fail_request(task.context);
+    if (result.domain == nullptr || !async_ctx_is_deferred(result.context)) {
+        fail_request(result.context);
         return result;
     }
     const auto &workspace = comm_workspace<CommWorkspaceKind::RDMA>(*result.domain);
@@ -63,25 +50,22 @@ inline __aicore__ Session make_session(TaskEvents &task, __gm__ int64_t *raw_con
         !pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
             temporary, reinterpret_cast<__gm__ uint8_t *>(workspace.addr), result.domain->rankId, result.native, 0, 0
         ))
-        fail_request(task.context);
+        fail_request(result.context);
     return result;
 }
 
 template <bool Put, typename T, typename Scratch>
-inline __aicore__ Event submit(
+inline __aicore__ void submit(
     Session &session, Scratch &scratch, __gm__ int64_t *local_context, __gm__ int64_t *remote_context, __gm__ T *dst,
     __gm__ T *src, int64_t bytes, int64_t peer
 ) {
-    Event event{};
-    auto &state = *session.task;
-    auto &ctx = state.context;
+    auto &ctx = session.context;
     if (!session.native.valid || ctx.completion_error_code == nullptr ||
         *ctx.completion_error_code != SIMPLER_ERROR_NONE || ctx.completion_count == nullptr ||
-        *ctx.completion_count > ctx.completion_capacity ||
-        state.pending >= ctx.completion_capacity - *ctx.completion_count || bytes <= 0 || bytes > INT32_MAX ||
-        peer < 0) {
+        *ctx.completion_count > ctx.completion_capacity || *ctx.completion_count == ctx.completion_capacity ||
+        bytes <= 0 || bytes > INT32_MAX || peer < 0) {
         fail_request(ctx);
-        return event;
+        return;
     }
     auto *comm = session.domain;
     if (comm == nullptr || reinterpret_cast<__gm__ CommContext *>(local_context) != comm ||
@@ -89,7 +73,7 @@ inline __aicore__ Event submit(
         comm->rankNum > COMM_MAX_RANK_NUM || comm->rankId >= comm->rankNum ||
         static_cast<uint64_t>(peer) >= comm->rankNum) {
         fail_request(ctx);
-        return event;
+        return;
     }
     const uint64_t local = comm->windowsIn[comm->rankId];
     // Both DSL pointers are views of the local registered allocation. Only the
@@ -98,7 +82,7 @@ inline __aicore__ Event submit(
     const uint64_t remote_view = reinterpret_cast<uint64_t>(Put ? dst : src);
     if (local_ptr < local || remote_view < local) {
         fail_request(ctx);
-        return event;
+        return;
     }
     const RdmaTransferArgsV1 request{
         reinterpret_cast<uint64_t>(comm),
@@ -108,42 +92,10 @@ inline __aicore__ Event submit(
         static_cast<uint64_t>(bytes),
         0
     };
-    ++state.pending;
     auto temporary = native_scratch(scratch);
-    if (!submit_checked<Put, false>(ctx, request, temporary, session.native.syncId, &session.native, &event.native)) {
-        fail_request(ctx);
-        return event;
-    }
-    event.session = &session;
-    event.pending = true;
-    return event;
+    // Match URMA: the verified explicit defer is a codegen marker. Register
+    // exactly once here, using this reusable session, and propagate all failures.
+    if (!submit_checked<Put>(ctx, request, temporary, session.native.syncId, &session.native)) fail_request(ctx);
 }
 
-inline __aicore__ bool wait(Event &event, Session &session) {
-    auto &state = *session.task;
-    if (!event.pending || event.session != &session || !event.native.Wait(session.native))
-        return fail_request(state.context);
-    event.pending = false;
-    --state.pending;
-    return true;
-}
-
-inline __aicore__ void defer(Event &event, Session &session) {
-    auto &state = *session.task;
-    if (!event.pending || event.session != &session) {
-        fail_request(state.context);
-        return;
-    }
-    const auto &workspace = comm_workspace<CommWorkspaceKind::RDMA>(*session.domain);
-    const CompletionToken token{
-        event.native.handle, 0, COMPLETION_ENGINE_ROCE, COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE, workspace.addr
-    };
-    if (!register_completion_condition(state.context, token)) {
-        fail_request(state.context);
-        return;
-    }
-    event.pending = false;
-    --state.pending;
-    pto2::detail::defer_flush(state.context);
-}
 }  // namespace simpler::rdma
