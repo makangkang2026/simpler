@@ -1958,16 +1958,14 @@ class ChipWorker:
                 be published for a run that never launched or that later failed
                 on the device.
 
-                With args dump enabled this also moves that run's argument
-                *content*: its payload file and its manifest are finished in
-                the background, so the payload file may still be growing when a
-                reader opens it, and the manifest is what publication produces.
-                Each run owns an exclusive `args.e<epoch>.bin`, the manifest
-                names it through the `bin_file` field readers already use, and
-                nothing is deleted — a reused output prefix accumulates files. A
-                run that dies without an observed device fence is **not**
-                recovered on this path, which the default path does do; see
-                docs/dfx/args-dump.md.
+                Device collectors share `recording_N/execution_M/` under the
+                output prefix. Args Dump finishes writing the payload in the
+                background before publishing `args_dump/args_dump.json`.
+                Read the published manifest's `bin_file` field to locate the
+                optional `args.bin` in the same directory.
+                Reusing a prefix preserves earlier executions. A run that dies
+                without an observed device fence cannot be recovered on this
+                path. See docs/dfx/args-dump.md for the default path.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
             disable_pgo: Defaults to False. Set True to bypass online Calendar
@@ -2282,9 +2280,9 @@ class ChipWorker:
     def _prepare_native_run_with_pipeline_lease(self, callable_id, args, slot_id, generation, config=None, **kwargs):
         """Prepare one native run without crossing its device launch fence.
 
-        The lease generation is validated during admission. The returned
-        token's unique prepare epoch is authoritative for subsequent
-        launch/poll/wait/finalize calls on this ChipWorker.
+        Admission validates the lease generation. Pass the returned handle
+        to launch, poll, wait and finalize on this ChipWorker. Its read-only
+        identity remains available for diagnostics after finalization.
         Keep every tensor backing buffer referenced by ``args`` alive until
         finalize returns.
         """
@@ -2442,10 +2440,13 @@ class ChipWorker:
     def runtime_slot_count(self):
         return self._impl.runtime_slot_count
 
-    @property
-    def runtime_buffer_addrs(self):
-        """Address of each opaque host native-run storage buffer, in slot order."""
-        return list(self._impl.runtime_buffer_addrs)
+    def runtime_buffer_addr(self, run):
+        """Return this native run's host storage address, or zero when unavailable.
+
+        The diagnostic snapshot does not retain the storage. Keep the run
+        alive and exclude finalization while using the address.
+        """
+        return int(self._impl.runtime_buffer_addr(run))
 
     def arena_bank_gm_heap_base(self, bank_id):
         """Committed GM heap base of one arena bank, or 0 when uncommitted."""

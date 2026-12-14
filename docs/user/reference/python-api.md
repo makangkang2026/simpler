@@ -400,6 +400,17 @@ The provider may use owned or borrowed RTS initialization; this does not transfe
 physical ownership of the wrapped allocation. See the [source lifetime contract](../../buffer-abi.md#borrowed-device-sources-at-direct-l2)
 for failure and Program Worker teardown behavior.
 
+### Native device storage
+
+On a direct A2/A3 L2 Worker initialized with a borrowed context, use
+`worker.register_device_storage(owner, address=ptr, nbytes=capacity)` to
+register an external allocation for native run borrowing. `owner` is a
+`simpler.NativeStorage` capsule, not a Python tensor or an integer pointer.
+Use the returned Buffer for all views. The optional `access` grant defaults to
+`READWRITE`. Retry an interrupted `close()` on the same Buffer. Do not free the
+address manually or submit with an unconfirmed release. See the
+[native ownership contract](../../buffer-abi.md#native-storage-owners).
+
 ## `CallConfig`
 
 `CallConfig()` defaults are fine for an ordinary run.
@@ -411,7 +422,7 @@ for failure and Program Worker teardown behavior.
 | `enable_dump_args` | `0` | Capture per-task arguments |
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
-| `enable_scope_stats` | `0` | Writes `<output_prefix>/scope_stats/scope_stats.jsonl` |
+| `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 | `runtime_env` | — | TRB uses `ring_task_window`, `ring_heap`, and `ring_dep_pool`. HBG uses `ring_task_window[0]` for graph task capacity; its graph heap is sized after orchestration |
 

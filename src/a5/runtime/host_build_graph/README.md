@@ -9,15 +9,27 @@ outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Continuous rows per lane, dispatch bindings and dependency descriptors. AICPU fills the final rows and binds all Graph arguments before START. |
+| GM | Host-uploaded compact source ranges with uniform-stride dispatch replicas and startup row prefixes up to the first post-START Graph entry boundary, device-streamed remaining lane row segments, per-cluster Graph-ready sectors and dependency descriptors. Non-leader AICPU threads overlap counter reset, startup-prefix staging and any Phase-0 Graph materialization with leader startup and topology configuration before START, and all AICPU threads stream remaining lane row segments and Graph materializations in phase order while lanes run. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
-Several invocations can share a Graph's read-only source rows. Each invocation
-owns its argument bindings and completion targets. AICPU threads materialize
-disjoint task ranges, write the final lane rows, and join before the leader
-publishes START. A lane checks each business row's dependencies and calls the
+Several invocations can share a Graph's read-only source rows. All phases in an
+image share one dispatch replica stride so the Host uploads only the compact
+source image (embedding pre-resolved startup row prefixes up to the first
+post-START Graph entry boundary using replica-zero offsets), while each lane
+selects its reader-group replica at entry. Only inter-phase transitions carry
+`SyncAll` control rows: an initial Graph at Phase 0 is materialized before START
+without a pre-entry barrier, and a final Graph phase settles unobserved deferred
+records at lane exit without a trailing barrier. Non-leader AICPU threads
+overlap notification counter reset, per-cluster readiness reset, startup-prefix
+staging and any Phase-0 Graph materialization with leader handshake setup and
+topology configuration; once the startup prefix and any Phase-0 Graph are ready,
+the leader publishes START immediately and all AICPU threads stream subsequent
+lane row segments and Graph materializations in phase execution order
+concurrently with AICore execution. Each physical cluster polls its own 128-byte
+Graph-ready sector at a Graph-entry `SyncAll` before entering the invocation's
+rows. A lane checks each business row's dependencies and calls the
 bound kernel with its block index and block count.
 A lane's plain-call flag is derived from the rows assigned to that lane.
 A MIX block uses a local SSBUF rendezvous across its participating roles.
@@ -25,6 +37,18 @@ For `sync_start`, the Host places the entire cohort on distinct compatible lanes
 Each block can enter after its own lane and dependencies are ready. The kernel
 handles any synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
+
+On A5, a lane can bind one to eight consecutive unconditional calls in a
+local window. Each window holds at most 256 bytes of call metadata.
+The lane prefetches argument slots and Tensor descriptors, then installs the
+block context in SSBUF when it reaches each call. Hardware barriers, output
+fences and DONE credits retain their per-row order. An entry signal already
+issued by the preceding row is consumed once. Both AIC and AIV reset their
+kernel registers using the initializer compiled for their own instruction set.
+
+A control row, predicate, local join or software dependency wait ends the
+window. A window never crosses a Graph boundary. Calendars with deferred
+tasks, profiling, argument capture or task timing use the ordinary row loop.
 
 ### Graph boundaries
 
@@ -34,7 +58,13 @@ physical lane issues and receives each `SyncAll` in order, including lanes with
 no business rows. The output fence and assigned deferred waits precede the
 issue. A lane acquires visibility before the next business kernel reads its
 inputs.
-Adjacent Graphs share the boundary between them.
+Adjacent Graphs share the boundary between them. A lane stops prefetching
+at each Graph entry. Before issuing that entry's `SyncAll`, it waits for
+the AICPU to publish the Graph and invalidates the affected row cache lines.
+At other boundaries a lane can issue a wait-free `SyncAll` when its
+preceding window completes. The control row advances the boundary ordinal
+and consumes the release exactly once.
+
 After sampling, the Host can move ordinary tasks within their legal
 dependency windows when the calendar predicts a shorter combined duration.
 Each local search pass budgets actual phase recomputations, including the
@@ -52,10 +82,12 @@ constraints as DAG edges; the anchor does not create dependencies between
 tasks inside a phase. Graph body tasks already stay within their invocation.
 Each phase uses the same placement, completion barrier, and input wait
 planning as a single-phase calendar. The Host folds dependency-only Graph
-rows when the phase can carry their dependencies directly. After issuing a
-`SyncAll`, a lane can prepare the successor call using its immutable binding.
-The lane waits for the handoff before acquiring the successor's inputs and
-entering its kernel.
+rows when the phase can carry their dependencies directly.
+
+While the release is pending, the lane can bind a window of successor
+calls if the first call has no separate input wait. It consumes the release
+before signaling the next barrier and orders input reads before the kernel
+call. A call with a separate wait retains the ordinary input checks.
 
 The Host assigns serial invocations the same packed output address range,
 sized to the maximum `Graph::required_heap` in the run. Each invocation has
@@ -101,6 +133,37 @@ The supervisor also waits for all asynchronous registrations to settle.
 
 One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples its previous value before publishing its startup report.
+After reporting, an active A5 lane can use the discovery interval to prepare
+its local SSBUF context from the launch shape and Host metadata. It invalidates
+the data cache before this preparation. Until START, cached reads must stay
+off every cache line the AICPU can update.
+
+An ordinary calendar with hardware barriers can stage an entire lane that
+fits in one local window of at most eight calls. The calls must have no
+predicates, software input waits or software MIX rendezvous. The Host binds
+all four ordinary dispatch replicas to equivalent read-only argument slots
+and descriptors. Every replica uses the same kernel entry, completion
+credits and tensor buffers. A lane divides the logical cluster range into
+four reader groups and stages only a replica on its own physical die.
+A group on the other die, a partial window, Graph assembly, deferred work
+or diagnostic collection retains the normal binding and replica selection.
+
+A staged lane checks the header's worker count against its launch shape.
+The supervisor already validates that same count against all discovered
+workers before issuing START. Only after acquiring START can a lane
+prefetch the first argument vector and issue the staged calls. This path
+retains hardware synchronization, per-call completion and final exit waits.
+
+Each AIV initializes its own SSBUF mailbox with the prior lifecycle word
+before reporting. After acquiring START the AIC forwards it to both AIVs.
+A changed mailbox prompts one read of the global lifecycle word. Only
+that word admits the AIV. A late AIV that sees EXIT skips execution and
+acknowledges the COND nonce unless discovery rejected it. AIVs also read
+the global word every 64 polls in case discovery fails before the relay.
+The two mailboxes occupy reserved space
+before the private invocation contexts. Context offsets and the SoC SRAM
+lease count stay unchanged.
+
 After discovery and calendar initialization, the AICPU leader publishes the next
 even generation with a direct store to SET. The AICPU publishes EXIT to the
 same address with the low bit set. If discovery fails, the AICPU first records
@@ -154,10 +217,11 @@ Dependencies within a phase use the same completion protocol regardless of
 Graph membership. At a phase boundary, all lanes participate in the hardware
 SyncAll after their business rows and assigned deferred-completion waits.
 Cross-phase dependencies are ordered by that rendezvous, not by Graph shell
-counters. For a calendar with these boundaries, the supervisor observes a
+counters. For a calendar containing Graphs, the supervisor observes a
 separate progress counter with one credit per boundary and one per retired
-lane; it also waits for all registered deferred completions to settle. An
-ordinary calendar without boundaries retains its sink-completion observation.
+lane. A single Graph with no boundaries still owes one credit per lane.
+The supervisor also waits for all registered deferred completions to settle.
+Ordinary calendars use sink-completion observation.
 
 The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to
@@ -184,6 +248,9 @@ signals.
 
 During Host publication, the calendar fills `PercounterControl::urma` with the
 run's URMA domain bindings. The table is empty when the run has no URMA domains.
+After all AICores prove retirement, the active AICPU threads partition and
+validate/repair the stopped URMA queue rows in parallel before the finalizer
+merges and publishes `PercounterControl::urma_drain`.
 
 The sending AIV reserves every target of a URMA request before posting its
 first WQE. Each target identifies the domain, the physical queue row, and the

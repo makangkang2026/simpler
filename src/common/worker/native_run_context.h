@@ -27,6 +27,8 @@
 #include "runtime_c_api.h"
 #include "runtime.h"
 
+class WorkspaceRun;
+
 /**
  * The single placement-owned carrier for one progressable native lifecycle.
  * It captures immutable selection, identity, acceptance, configuration, and
@@ -114,10 +116,10 @@ struct NativeRunContext {
     }
 
     int poll_peer_cancel() {
-        if (peer_cancel_request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
-            __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+        if (peer_cancel_request == nullptr || peer_cancel_sent || physical_complete || execution_retired ||
+            active_execution == nullptr || __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
             return 0;
-        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        const int rc = runner->request_peer_cancel(*active_execution);
         if (rc == 0) peer_cancel_sent = true;
         return rc;
     }
@@ -172,6 +174,8 @@ struct NativeRunContext {
     bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
+    // Managed staging can outlive both preparation and execution slot ownership.
+    std::shared_ptr<WorkspaceRun> workspace;
     // Detached unmanaged HOST staging, owned until output delivery/release.
     void *retired_host_staging{nullptr};
     std::atomic<NativeRunPhase> phase{NativeRunPhase::Prepared};

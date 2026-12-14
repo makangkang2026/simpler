@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -59,7 +60,6 @@ int g_wait_rc{0};
 int g_completion_rc{0};
 std::array<int, 2> g_launch_rc{};
 std::array<int, 2> g_prepare_rc{};
-std::array<uint64_t, 2> g_prepare_epochs{};
 std::array<bool, 2> g_joinable_boundary_requested{};
 int g_joined_rc{0};
 bool g_joined_throws{false};
@@ -78,7 +78,6 @@ int prepare_run(
 ) {
     g_slots[runtime] = descriptor->pipeline_slot;
     g_complete[descriptor->pipeline_slot] = false;
-    g_prepare_epochs[descriptor->pipeline_slot] = descriptor->run_epoch;
     g_joinable_boundary_requested[descriptor->pipeline_slot] = descriptor->joinable_boundary != 0;
     g_events.push_back("prepare" + std::to_string(descriptor->pipeline_slot));
     return g_prepare_rc[descriptor->pipeline_slot];
@@ -138,7 +137,6 @@ void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
     g_completion_rc = 0;
     g_launch_rc = {};
     g_prepare_rc = {};
-    g_prepare_epochs = {};
     g_joinable_boundary_requested = {};
     g_joined_rc = 0;
     g_joined_throws = false;
@@ -287,9 +285,9 @@ TEST(ChipRunLaneJoinedLaunchTest, PeerBindingReportsTheSuccessorsPrepareRefusal)
     prime_worker(worker);
     ChipRunLane lane(worker);
     auto first = submit(lane, 30, 0, true, host_args());
-    worker.prepare_run_fn_ = [](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                                const NativeRunDescriptor *descriptor) {
-        publish_released_preparation(runtime, descriptor->run_epoch);
+    worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t, const void *, const CallConfig *,
+                                const NativeRunDescriptor *) {
+        publish_released_preparation(runtime, ctx);
         return -5;
     };
     auto second = submit(lane, 31, 1, false, host_args());
@@ -392,9 +390,9 @@ TEST(ChipRunLaneJoinedLaunchTest, CleanPrepareRefusalDoesNotReleaseAPredecessors
     ChipRunLane lane(worker);
     int caller;
     ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
-    worker.prepare_run_fn_ = [](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                                const NativeRunDescriptor *descriptor) {
-        publish_released_preparation(runtime, descriptor->run_epoch);
+    worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t, const void *, const CallConfig *,
+                                const NativeRunDescriptor *) {
+        publish_released_preparation(runtime, ctx);
         return -77;
     };
     EXPECT_THROW(lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller), RunPreparationRefused);
@@ -416,7 +414,7 @@ TEST(ChipRunLaneJoinedLaunchTest, UnstartedSuccessorReleasesOnlyItsBorrowAndRetr
     g_joined_rc = -777;
     worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver_outputs) {
         const int rc = finalize_run(ctx, runtime, deliver_outputs);
-        if (rc == 0 && slot_of(runtime) == 1) publish_released_preparation(runtime, g_prepare_epochs[1]);
+        if (rc == 0 && slot_of(runtime) == 1) publish_released_preparation(runtime, ctx);
         return rc;
     };
     EXPECT_THROW(lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller), RunPreparationRefused);
@@ -1421,34 +1419,55 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {
 }
 
 TEST(ChipRunLaneCallerBuffersTest, ARefusedFixedDepthPlanAbortKeepsTheWaitingRunsBorrow) {
-    ChipWorker worker;
-    prime_worker(worker);
-    prime_caller_buffers(worker);
-    ASSERT_FALSE(worker.automatic_admission_);
-    unsigned aborts = 0;
-    // The callback ABI has no capture, so the context owns the observed count.
-    worker.device_ctx_ = &aborts;
-    worker.abort_run_plan_fn_ = [](void *ctx, uint32_t slot, uint64_t epoch) -> int {
-        ++*static_cast<unsigned *>(ctx);
-        EXPECT_EQ(slot, 1u);
-        EXPECT_EQ(epoch, 0u);
-        return PTO_RUNTIME_ERR_INVALID_STATE;
-    };
-    ChipRunLane lane(worker);
-    ChipRun first = submit(lane, 101, 0, true, device_args());
-    ASSERT_TRUE(first.launched());
-    g_prepare_rc[1] = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
-    ChipRun waiting = submit(lane, 102, 1, true, device_args());
-    ASSERT_FALSE(waiting.launched());
-    EXPECT_THROW(waiting.abandon(), std::runtime_error);
-    EXPECT_EQ(aborts, 1u);
-    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}}));
-    g_complete[0] = true;
-    EXPECT_TRUE(first.done());
-    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}, {1, 0}}));
-    EXPECT_THROW(lane.close(), std::runtime_error);
-    worker.device_ctx_ = nullptr;
-    worker.finalize();
+    for (bool has_abort : {true, false}) {
+        SCOPED_TRACE(has_abort);
+        ChipWorker worker;
+        prime_worker(worker);
+        prime_caller_buffers(worker);
+        ASSERT_FALSE(worker.automatic_admission_);
+        struct Abort {
+            unsigned calls{0};
+            unsigned waits{0};
+            const void *owner{nullptr};
+        } abort;
+        worker.device_ctx_ = &abort;
+        worker.prepare_run_fn_ = [](void *ctx, void *storage, int32_t id, const void *args, const CallConfig *config,
+                                    const NativeRunDescriptor *descriptor) {
+            if (descriptor->pipeline_slot == 1) {
+                auto &observed = *static_cast<Abort *>(ctx);
+                ++observed.waits;
+                EXPECT_NE(descriptor->wait_owner, observed.owner);
+                observed.owner = descriptor->wait_owner;
+            }
+            return prepare_run(ctx, storage, id, args, config, descriptor);
+        };
+        worker.abort_run_plan_fn_ = [](void *ctx, uint32_t slot, const void *owner) -> int {
+            auto &observed = *static_cast<Abort *>(ctx);
+            ++observed.calls;
+            EXPECT_EQ(slot, 1u);
+            EXPECT_NE(owner, nullptr);
+            EXPECT_EQ(owner, observed.owner);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        };
+        if (!has_abort) worker.abort_run_plan_fn_ = nullptr;
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0, true, device_args());
+        ASSERT_TRUE(first.launched());
+        g_prepare_rc[1] = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+        ChipRun waiting = submit(lane, 102, 1, true, device_args());
+        ASSERT_FALSE(waiting.launched());
+        ASSERT_FALSE(waiting.done());
+        EXPECT_THROW(waiting.abandon(), std::runtime_error);
+        EXPECT_GE(abort.waits, 2u);
+        EXPECT_EQ(abort.calls, has_abort ? 1u : 0u);
+        EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}}));
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{2, 1}, {1, 0}}));
+        EXPECT_THROW(lane.close(), std::runtime_error);
+        worker.device_ctx_ = nullptr;
+        worker.finalize();
+    }
 }
 
 // The lane, borrow table and guarded free are real; only device execution is stubbed.
@@ -1638,16 +1657,11 @@ TEST(ChipRunLaneJoinedLaunchTest, MissingOrStalePrepareReleaseKeepsItsBorrow) {
         ChipRunLane lane(worker);
         int caller;
         ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
-        worker.prepare_run_fn_ =
-            stale ?
-                +[](void *, void *runtime, int32_t, const void *, const CallConfig *,
-                    const NativeRunDescriptor *descriptor) {
-                    publish_released_preparation(runtime, descriptor->run_epoch - 1);
-                    return -77;
-                } :
-                +[](void *, void *, int32_t, const void *, const CallConfig *, const NativeRunDescriptor *) {
-                    return -77;
-                };
+        if (stale) publish_released_preparation(worker.runtime_bufs_[1].data(), worker.device_ctx_);
+        worker.prepare_run_fn_ = [](void *, void *, int32_t, const void *, const CallConfig *,
+                                    const NativeRunDescriptor *) {
+            return -77;
+        };
         try {
             lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
             FAIL() << "unproven preparation must fail";
@@ -1767,6 +1781,14 @@ protected:
         worker.device_ctx_ = nullptr;
         worker.initialized_ = false;
     }
+    std::shared_ptr<ChipWorker::NativeRunEntry> launched_run(uint64_t epoch) {
+        auto entry = std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, epoch);
+        entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
+        std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
+        entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
+        worker.native_runs_.insert(entry);
+        return entry;
+    }
     void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
     void grant() {
         const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
@@ -1860,7 +1882,7 @@ TEST_F(ChipWorkerDomainOwnersTest, UnenrolledLegacyDomainKeepsItsOriginalRelease
 
 TEST_F(ChipWorkerDomainOwnersTest, ActiveNativeRunWithoutTensorBorrowKeepsDomainDeferred) {
     grant();
-    worker.native_runs_.emplace(23, std::make_unique<ChipWorker::NativeRunEntry>());
+    worker.native_runs_.insert(std::make_shared<ChipWorker::NativeRunEntry>(worker, 0, 1, 23));
     worker.comm_defer_domain_release_vote_fn_ = [](void *, uint64_t, size_t, uint32_t) -> int {
         return COMM_DOMAIN_ADMISSION_STOPPED;
     };
@@ -2115,16 +2137,9 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedAfterUrmaDrainFailureIsIrrec
     worker.finalize_run_fn_ = [](void *, void *, int) -> int {
         return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
     };
-    const uint64_t epoch = 404;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(404);
 
-    const auto outcome = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(outcome.rc, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
@@ -2152,19 +2167,12 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedWithSdkFirstErrorBlocksDomai
     };
     const CallerDeviceBuffers::Span span{0xA000, 1};
     ASSERT_TRUE(owners.borrow(23, &span, 1));
-    const uint64_t epoch = 405;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(405);
 
-    const auto outcome = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto outcome = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(outcome.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(outcome.rc, -4371);
-    EXPECT_EQ(worker.native_runs_.count(epoch), 1u);
+    EXPECT_EQ(worker.native_runs_.count(entry), 1u);
     EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
     EXPECT_FALSE(worker.has_retryable_comm_deferral());
 
@@ -2191,26 +2199,19 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
         std::memset(storage, 0, sizeof(kNativeRunContextMagic));
         return 0;
     };
-    const uint64_t epoch = 406;
-    auto entry = std::make_unique<ChipWorker::NativeRunEntry>();
-    entry->storage = ChipWorker::RuntimeStorage(64, 64, nullptr);
-    std::memcpy(entry->storage.data(), &kNativeRunContextMagic, sizeof(kNativeRunContextMagic));
-    entry->slot_id = 0;
-    entry->run_epoch = epoch;
-    entry->phase = ChipWorker::NativeRunPhase::LAUNCHED;
-    worker.native_runs_.emplace(epoch, std::move(entry));
+    const auto entry = launched_run(406);
 
-    const auto first = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto first = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(first.fault, ChipWorker::FinalizeFault::Failed);
     EXPECT_EQ(first.rc, PTO_RUNTIME_ERR_INVALID_STATE);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
     EXPECT_TRUE(worker.has_retryable_comm_deferral());
 
-    const auto second = worker.finalize_native_run_epoch(epoch, nullptr, ChipWorker::FinalizeMode::Caller);
+    const auto second = worker.finalize_native_run_entry(entry, ChipWorker::FinalizeMode::Caller);
     EXPECT_EQ(second.fault, ChipWorker::FinalizeFault::None);
     EXPECT_EQ(second.rc, 0);
     EXPECT_TRUE(second.context_destroyed);
-    EXPECT_EQ(worker.native_runs_.count(epoch), 0u);
+    EXPECT_EQ(worker.native_runs_.count(entry), 0u);
     EXPECT_FALSE(worker.has_irrecoverable_comm_failure());
 }
 

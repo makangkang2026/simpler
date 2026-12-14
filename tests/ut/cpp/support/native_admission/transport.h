@@ -16,12 +16,19 @@
 #include <limits>
 #include <utility>
 #include <string>
+#include <thread>
 #include <vector>
 namespace native_admission_transport {
 struct AsyncCopy {
     void *destination;
     const void *source;
     size_t bytes;
+};
+struct StreamEvent {
+    enum class Op { Record, Wait };
+    Op op;
+    void *stream;
+    void *event;
 };
 struct Control {
     size_t ceiling{std::numeric_limits<size_t>::max()};
@@ -77,6 +84,8 @@ struct Control {
     std::vector<std::vector<unsigned char>> aicpu_argument_copies;
     size_t binary_register_calls{0};
     size_t event_create_calls{0};
+    bool trace_stream_events{false};
+    std::vector<StreamEvent> stream_events;
     size_t event_destroy_calls{0};
     size_t live_events{0};
     size_t fail_event_create{0};
@@ -100,7 +109,10 @@ struct Control {
     std::vector<void *> observed_streams;
     bool events_complete{true};
     bool recording_active{false};
+    // CANN capture modes belong to the thread that exchanges them.
+    std::thread::id caller_thread{std::this_thread::get_id()};
     size_t capture_mode_exchanges{0};
+    size_t reader_capture_mode_exchanges{0};
     size_t fail_capture_mode_exchange{0};
     int event_wait_rc{0};
     std::vector<std::pair<void *, const void *>> uploads;

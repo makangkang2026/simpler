@@ -265,6 +265,14 @@ typedef struct NativeRunDescriptor {
     NativeRunProvenance provenance;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
+    /**
+     * Optional owner of this attempt's RESOURCE_WAIT cancellation. Supply a
+     * distinct object per attempt and keep it alive through cancellation or
+     * retry and until all callbacks using it return. Neither the descriptor
+     * nor runtime storage is distinct across retries. Only the address is
+     * compared. Leave null if the caller only retries or closes the context.
+     */
+    const void *wait_owner;
 } NativeRunDescriptor;
 
 /**
@@ -785,19 +793,13 @@ int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx);
 uint32_t simpler_admissible_run_resource_sets_ctx(DeviceContextHandle ctx);
 
 /**
- * Give up every resource a saved plan on `pipeline_slot` still holds, and
- * forget the plan.
- *
- * The one entry an abandonment uses for a run whose prepare asked to wait: such
- * a run holds its input staging reference, the context's growth permission and
- * whatever its in-flight transaction staged, none of which an unprepared run
- * holds. Idempotent — a slot with no plan for this epoch reports success.
- *
- * @return 0 when the slot holds no plan for `run_epoch` afterwards,
- *         PTO_RUNTIME_ERR_INVALID_STATE when the run could still have reached
- *         the device, so its borrows must not be handed back here
+ * Cancel only a parked prepare for the supplied non-null wait_owner.
+ * A retry takes over its saved plan and disarms the previous cancellation.
+ * A late or repeated cancellation returns success without disturbing another
+ * attempt. A live reservation or execution on the matching slot prevents
+ * cancellation and returns PTO_RUNTIME_ERR_INVALID_STATE.
  */
-int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, uint64_t run_epoch);
+int simpler_abort_run_plan_ctx(DeviceContextHandle ctx, uint32_t pipeline_slot, const void *wait_owner);
 
 /**
  * Publish every diagnostic run this context has closed, then report.
@@ -1093,12 +1095,11 @@ int simpler_run(
  * run outside capture. Borrowed execution requires simpler_launch_run_on_stream;
  * the legacy simpler_kernel_mode_launch entry remains unsupported.
  *
- * A clean failed preparation writes a host-only release marker and this
- * descriptor's run_epoch into its destroyed carrier storage. This marker is
- * consumed by ChipWorker; zero only means destruction, not input release.
- * Missing, stale or unrecognized markers do not permit releasing inputs.
- * Failed prepare storage can be reused directly; prepare clears an unconsumed
- * release marker before constructing its next carrier.
+ * A clean failed preparation writes a host-only release marker into the
+ * destroyed carrier. Only the same context and storage can consume it, once,
+ * before reuse. Zero alone only proves destruction. The caller owns the
+ * storage exclusively through consumption. A new preparation discards an
+ * unconsumed marker before it can reject an invalid descriptor.
  *
  * Onboard prepare is non-reentrant on one thread within a loaded runtime
  * module, including calls for a different context or through simpler_run().
@@ -1297,7 +1298,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * Wait if needed, validate/copy results, and release the opaque prepared run.
  * Also safely aborts a run that was prepared but never launched.
  * A launch explicitly known not to have submitted execution-visible work
- * leaves its epoch release marker after successful cleanup. A returned
+ * leaves its release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;

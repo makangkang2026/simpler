@@ -53,6 +53,7 @@ public:
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);
+    void prepare_front();
     void activate();
     void abandon();
     // Release a caller-owned submission after its last possible execution.
@@ -63,6 +64,8 @@ public:
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    /// Snapshot of this submission's native storage, or zero when unavailable.
+    uint64_t runtime_buffer_addr() const;
 
     /**
      * This run's diagnostic admission deadline, or a default-constructed

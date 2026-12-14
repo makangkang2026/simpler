@@ -24,6 +24,7 @@
 
 namespace simpler::percounter {
 namespace {
+
 struct ProfileOwner {
     const HostApi *api;
     void *device;
@@ -48,11 +49,6 @@ std::vector<T> read_records(const ProfileOwner &owner, uint64_t offset, uint64_t
                       ) != 0)
         throw std::runtime_error("percounter profiling download failed");
     return records;
-}
-
-bool publish(const ProfileOwner &owner, ChipSwimlaneExtensionSection section, const std::ostringstream &json) {
-    const auto payload = json.str();
-    return owner.api->publish_chip_swimlane_extension(section, payload.data(), payload.size());
 }
 
 const char *task_event_name(PercounterTaskEventKind kind) {
@@ -153,7 +149,7 @@ void append_wait_observation(std::ostringstream &output, const PercounterWaitObs
     if (rounds != 0) output << ",\"wait_check_rounds\":" << rounds;
 }
 
-bool export_timing(const ProfileOwner &owner) {
+bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
     const auto &layout = owner.layout;
     const auto headers =
         read_records<PercounterProfileBuffer>(owner, layout.profile_buffers_offset, SCHEDULER_WORKER_CAPACITY);
@@ -175,7 +171,6 @@ bool export_timing(const ProfileOwner &owner) {
           << "\",\"records\":[";
     streams << "{\"streams\":[";
     bool first_task = true, first_stream = true;
-    const auto epoch = owner.api->run_epoch();
     const auto task_token = [&](uint64_t id) {
         if (id >= layout.task_count) throw std::runtime_error("invalid percounter task id");
         if (id < layout.table_task_count) return TaskId::make_global(static_cast<int32_t>(id));
@@ -201,8 +196,8 @@ bool export_timing(const ProfileOwner &owner) {
         if (!first_event) task_events << ',';
         first_event = false;
         task_events << "\n{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
-                    << ",\"run_epoch\":" << epoch << ",\"task_id\":" << TaskId::to_uint64(token)
-                    << ",\"block_index\":" << block << ",\"block_count\":" << blocks << ",\"worker_id\":" << worker
+                    << ",\"task_id\":" << TaskId::to_uint64(token) << ",\"block_index\":" << block
+                    << ",\"block_count\":" << blocks << ",\"worker_id\":" << worker
                     << ",\"cluster_index\":" << header.cluster_index << ",\"cluster_lane\":" << header.cluster_lane;
         if (timing != nullptr) {
             task_events << ",\"dispatch_cycles\":" << timing->dispatch << ",\"kernel_start_cycles\":" << timing->start
@@ -258,10 +253,9 @@ bool export_timing(const ProfileOwner &owner) {
             }
             first_task = false;
             kernels << '[' << worker << ',' << TaskId::to_uint64(task_token(percounter_order_task_id(task.entry)))
-                    << ',' << registration << ',' << task.start << ',' << task.kernel_end << ",0," << epoch << ','
+                    << ',' << registration << ',' << task.start << ',' << task.kernel_end << ",0" << ','
                     << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry) << ']';
-            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ',' << epoch
-                  << ']';
+            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ']';
             if (task.kernel_end < task.start || task.kernel_end > finish)
                 throw std::runtime_error("invalid percounter kernel return timestamp");
             emit_task_event(
@@ -308,8 +302,7 @@ bool export_timing(const ProfileOwner &owner) {
                 if (!first_range) range_events << ',';
                 first_range = false;
                 range_events << "{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
-                             << ",\"run_epoch\":" << epoch << ",\"worker_id\":" << worker
-                             << ",\"cluster_index\":" << header.cluster_index
+                             << ",\"worker_id\":" << worker << ",\"cluster_index\":" << header.cluster_index
                              << ",\"cluster_lane\":" << header.cluster_lane;
                 if (event.kind == PercounterTaskEventKind::CalendarExitWait) {
                     if (event.detail <= event.cycles || event.entry > UINT32_MAX)
@@ -403,7 +396,7 @@ bool export_timing(const ProfileOwner &owner) {
             const auto &record = records[index];
             if (index) streams << ',';
             streams << "\n{\"start_cycles\":" << record.start_time << ",\"end_cycles\":" << record.end_time
-                    << ",\"run_epoch\":" << epoch << ",\"loop_iter\":0,\"kind\":\""
+                    << ",\"loop_iter\":0,\"kind\":\""
                     << profile_phase_name(static_cast<ProfilePhase>(record.kind & 0xffffU))
                     << "\",\"tasks_processed\":0,\"task_id\":";
             const auto phase = static_cast<ProfilePhase>(record.kind & 0xffffU);
@@ -509,11 +502,15 @@ bool export_timing(const ProfileOwner &owner) {
                   << ",\"materialize_end_cycles\":" << graph.materialize_end_cycles << '}';
     }
     lifecycle << ']';
-    return publish(owner, ChipSwimlaneExtensionSection::AicoreTasks, kernels) &&
-           publish(owner, ChipSwimlaneExtensionSection::SchedulerTasks, tasks) &&
-           publish(owner, ChipSwimlaneExtensionSection::CalendarTaskEvents, task_events) &&
-           publish(owner, ChipSwimlaneExtensionSection::AicpuLifecycleRecords, lifecycle) &&
-           (!capture_scalar || publish(owner, ChipSwimlaneExtensionSection::SchedulerRecords, streams));
+    const auto publish = [&owner, recording_key](ChipSwimlaneExtensionSection section, const std::ostringstream &json) {
+        const auto payload = json.str();
+        return owner.api->publish_chip_swimlane_extension(section, payload.data(), payload.size(), recording_key);
+    };
+    return publish(ChipSwimlaneExtensionSection::AicoreTasks, kernels) &&
+           publish(ChipSwimlaneExtensionSection::SchedulerTasks, tasks) &&
+           publish(ChipSwimlaneExtensionSection::CalendarTaskEvents, task_events) &&
+           publish(ChipSwimlaneExtensionSection::AicpuLifecycleRecords, lifecycle) &&
+           (!capture_scalar || publish(ChipSwimlaneExtensionSection::SchedulerRecords, streams));
 }
 }  // namespace
 
@@ -531,8 +528,8 @@ void retain_profile_state(
         for (size_t i = 0; i < invocations.size(); ++i) {
             const auto &inv = invocations[i];
             if (i != 0) graphs << ',';
-            graphs << "{\"shell\":" << inv.shell_task_id << ",\"run_epoch\":" << api->run_epoch()
-                   << ",\"definition\":\"callable/" << runtime->callable_content_hash() << '/';
+            graphs << "{\"shell\":" << inv.shell_task_id << ",\"definition\":\"callable/"
+                   << runtime->callable_content_hash() << '/';
             const auto hint = hints.find(static_cast<int32_t>(inv.shell_task_id));
             if (hint == hints.end()) {
                 graphs << "template/" << inv.template_index;
@@ -557,7 +554,7 @@ void retain_profile_state(
             const auto &invocation = invocations[i];
             const uint64_t end = body + graph_plan.templates[invocation.template_index].tasks.size();
             if (i != 0) mapping << ',';
-            mapping << '[' << api->run_epoch() << ',' << body << ',' << end << ','
+            mapping << '[' << body << ',' << end << ','
                     << TaskId::to_uint64(TaskId::make_sub_task(invocation.shell_task_id, 0)) << ']';
             body = end;
         }
@@ -592,7 +589,7 @@ void retain_profile_state(
     owners.insert_or_assign(runtime, std::move(owner));
 }
 
-bool publish_calendar_profiling(Runtime *runtime) {
+bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key) {
     ProfileOwner owner{};
     {
         std::scoped_lock lock(owners_mutex);
@@ -600,16 +597,18 @@ bool publish_calendar_profiling(Runtime *runtime) {
         if (it == owners.end()) return true;
         owner = it->second;
     }
-    if (owner.layout.profiling_level >= 2 && !export_timing(owner)) return false;
+    if (owner.layout.profiling_level >= 2 && !export_timing(owner, recording_key)) return false;
     // The retained collector marks missing metadata when its budget is full.
     // Reserve that budget for timing records before offering optional labels.
     if (!owner.graph_instances.empty())
         owner.api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::GraphInstances, owner.graph_instances.data(), owner.graph_instances.size()
+            ChipSwimlaneExtensionSection::GraphInstances, owner.graph_instances.data(), owner.graph_instances.size(),
+            recording_key
         );
     if (owner.layout.profiling_level == 1 && !owner.task_id_ranges.empty())
         owner.api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::CalendarTaskIdRanges, owner.task_id_ranges.data(), owner.task_id_ranges.size()
+            ChipSwimlaneExtensionSection::CalendarTaskIdRanges, owner.task_id_ranges.data(),
+            owner.task_id_ranges.size(), recording_key
         );
     return true;
 }

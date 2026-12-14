@@ -161,7 +161,6 @@ SimDeviceRunnerBase::RunResourceStaging SimDeviceRunnerBase::build_run_resources
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
-    staged.device_run_results = RunResourceSlots<NativeInvocationResultStorage>::build(granted);
     // The bank carries constructor arguments. Built here rather than filled in
     // after a resize, so the table is never visible holding a null entry.
     staged.arena_banks = RunResourceSlots<std::unique_ptr<ArenaBank>>::build(granted);
@@ -182,7 +181,6 @@ void SimDeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStagin
     run_image_stagings_.commit(std::move(staged.run_image_stagings));
     arena_banks_.commit(std::move(staged.arena_banks));
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
-    device_run_results_.commit(std::move(staged.device_run_results));
     // Last: until this is published, no run may name a set in the new tables.
     granted_run_resource_sets_ = granted;
 }
@@ -615,14 +613,10 @@ int SimDeviceRunnerBase::device_memset(void *dev_ptr, int value, size_t bytes) {
     return 0;
 }
 
-uint64_t SimDeviceRunnerBase::run_result_region_base(uint32_t pipeline_slot) {
-    if (pipeline_slot >= device_run_results_.size()) return 0;
-    return reinterpret_cast<uint64_t>(&device_run_results_[pipeline_slot]);
-}
-
-int SimDeviceRunnerBase::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (run_epoch == 0 || pipeline_slot >= device_run_results_.size()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    __atomic_store_n(&device_run_results_[pipeline_slot].peer_cancel_epoch, run_epoch, __ATOMIC_RELEASE);
+int SimDeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
+    if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &storage = active.prepared->result_storage;
+    __atomic_store_n(&storage.peer_cancel_requested, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -634,7 +628,7 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
 
     std::unique_ptr<ActiveExecution> active;
     try {
-        active = std::make_unique<ActiveExecution>(nullptr, LaunchProgress::NotStarted);
+        active = std::make_unique<ActiveExecution>(context_lease_);
     } catch (...) {
         outcome.rc = PTO_RUNTIME_ERR_INTERNAL;
         return outcome;
@@ -652,7 +646,7 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
     outcome.progress = transaction.progress;
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
-        withdraw_unlaunched_collectors_for_run(outcome.prepared->dfx, outcome.prepared->identity.run_epoch);
+        withdraw_unlaunched_collectors_for_run(outcome.prepared->dfx, outcome.prepared->dfx_recording_key);
     } else {
         active->prepared = std::move(outcome.prepared);
         active->progress = transaction.progress;
@@ -662,43 +656,8 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
     return outcome;
 }
 
-void SimDeviceRunnerBase::retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.emplace(run_epoch, device_run_results_[pipeline_slot].result);
-}
-
-void SimDeviceRunnerBase::release_run_result(uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.erase(run_epoch);
-}
-
 bool SimDeviceRunnerBase::native_runs_outstanding() const {
-    if (native_run_active()) return true;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    return !retained_run_results_.empty();
-}
-
-const uint8_t *
-SimDeviceRunnerBase::device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const {
-    if (bytes_out != nullptr) *bytes_out = 0;
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return nullptr;
-    const auto retained = retained_run_results_.find(run_epoch);
-    const DeviceRunResultRegion &region =
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result;
-    if (!device_run_result_published(region, run_epoch)) return nullptr;
-    if (bytes_out != nullptr) *bytes_out = region.payload_bytes;
-    return region.payload;
-}
-
-DeviceRunTerminal SimDeviceRunnerBase::device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(retained_result_mu_);
-    if (pipeline_slot >= device_run_results_.size()) return {};
-    const auto retained = retained_run_results_.find(run_epoch);
-    return device_run_result_terminal(
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result,
-        run_epoch
-    );
+    return native_run_active() || context_lease_.use_count() > 1;
 }
 
 void SimDeviceRunnerBase::get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size) {
@@ -1145,18 +1104,17 @@ void SimDeviceRunnerBase::publish_host_phase_run_to_collector(uint32_t pipeline_
     chip_swimlane_collector_.set_host_orchestrated(run.host_orchestrated);
 }
 
-void SimDeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_slot) {
+void SimDeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t recording_key) {
     if (pipeline_slot >= host_phase_runs_.size()) return;
     const simpler::dfx::HostPhaseRecordStore &records = host_phase_runs_[pipeline_slot].records;
-    if (!records.finished()) return;
-    chip_swimlane_collector_.set_host_phase_records(
-        records.submit_records(), records.device_upload_records(), records.submitted_tasks(), records.total_records(),
-        records.dropped_records()
-    );
+    if (!chip_swimlane_collector_.set_host_phase_records_for_run(recording_key, records)) {
+        chip_swimlane_collector_.note_host_state_incomplete(recording_key);
+        LOG_WARN("Chip Swimlane could not save Host phase records");
+    }
 }
 
 int SimDeviceRunnerBase::start_shared_collectors_for_run(
-    const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
+    const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission
 ) {
     // Read before the first owner is asked. A release that lands between this
     // read and a caller's wait has already advanced past it, so the caller
@@ -1183,12 +1141,22 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
     struct RollbackGuard {
         SimDeviceRunnerBase *self;
         const DfxRunConfig &dfx;
-        uint64_t run_epoch;
+        uint64_t dfx_recording_key;
         const bool *done;
         ~RollbackGuard() {
-            if (!*done) self->undo_admission_attempt(dfx, run_epoch);
+            if (!*done) self->undo_admission_attempt(dfx, dfx_recording_key);
         }
-    } rollback{this, dfx, run_epoch, &admitted_all};
+    } rollback{this, dfx, run_metadata.dfx_recording_key, &admitted_all};
+
+    std::string recording;
+    if (run_metadata.dfx_recording_key != 0) {
+        recording = dfx.output.directory().string();
+        if (recording.empty()) {
+            LOG_ERROR("DFX: cannot reserve a recording under %s", dfx.output_prefix.c_str());
+            decline("dfx_output");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+    }
 
     // Opening a non-retained window drops the previous run's host records,
     // so it belongs with the collector start at launch.
@@ -1196,29 +1164,22 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         return create_thread(std::move(fn));
     };
     if (dfx.chip_swimlane_enabled()) {
-        // Same rule as the onboard base: configuration picks the path, and a
-        // run the retaining collector will not admit fails here rather than
-        // falling into the single-run reset, which would drop a predecessor's
-        // records. The reader shards start first because admission waits for
-        // their acknowledgement of the run table.
-        if (chip_swimlane_collector_.retains_runs()) {
-            chip_swimlane_collector_.start(thread_factory);
-            if (!chip_swimlane_collector_.run_begin(
-                    run_epoch, dfx.output_prefix, dfx.chip_swimlane_level, run_metadata.core_types,
-                    run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why
-                )) {
-                LOG_ERROR(
-                    "ChipSwimlane: run %llu was not admitted for retained collection",
-                    static_cast<unsigned long long>(run_epoch)
-                );
-                decline("chip_swimlane");
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
-        } else {
-            chip_swimlane_collector_.begin_run(dfx.output_prefix, dfx.chip_swimlane_level);
-            chip_swimlane_collector_.start(thread_factory);
+        // Admission waits for the reader shards to acknowledge the new owner.
+        chip_swimlane_collector_.start(thread_factory);
+        if (!chip_swimlane_collector_.run_begin_execution(
+                run_metadata.dfx_recording_key, recording, dfx.chip_swimlane_level, run_metadata.core_types,
+                run_metadata.core_type_count, run_metadata.host_orchestrated, run_metadata.artifact_identity, &why,
+                run_metadata.host_invocation
+            )) {
+            LOG_ERROR(
+                "Chip Swimlane could not admit recording %llu",
+                static_cast<unsigned long long>(run_metadata.dfx_recording_key)
+            );
+            decline("chip_swimlane");
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
+    const uint64_t key = run_metadata.dfx_recording_key;
     if (dfx.dump_args_enabled()) {
         // Configuration picks the path, as it does for swimlane and PMU: a run
         // a retaining collector will not admit fails here, before any kernel is
@@ -1226,16 +1187,15 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // zero counters a predecessor's writer is still acknowledging against.
         if (dump_collector_.retains_runs()) {
             dump_collector_.start(thread_factory);
-            if (!dump_collector_.run_begin(run_epoch, dfx.output_prefix, dfx.dump_args_level, &why)) {
+            if (!dump_collector_.run_begin(key, recording, dfx.dump_args_level, &why)) {
                 LOG_ERROR(
-                    "ArgsDump: run %llu was not admitted for retained collection",
-                    static_cast<unsigned long long>(run_epoch)
+                    "ArgsDump: run %llu was not admitted for retained collection", static_cast<unsigned long long>(key)
                 );
                 decline("args_dump");
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
         } else {
-            dump_collector_.begin_run(dfx.output_prefix, dfx.dump_args_level, run_epoch);
+            dump_collector_.begin_run(recording, dfx.dump_args_level, key);
             dump_collector_.start(thread_factory);
         }
     }
@@ -1246,13 +1206,13 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // drop a predecessor's rows.
         if (pmu_collector_.retains_runs()) {
             // Reader shards before admission, and only here: admitting a run
-            // waits for every shard to acknowledge the new epoch table, and a
+            // waits for every shard to acknowledge the new recording table, and a
             // shard that has not been spawned cannot acknowledge anything.
             pmu_collector_.start(thread_factory);
-            if (!pmu_collector_.run_begin(run_epoch, make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, &why)) {
+            if (!pmu_collector_.run_begin(key, make_pmu_csv_path(recording), dfx.pmu_event_type, &why)) {
                 LOG_ERROR(
                     "PmuCollector: run %llu was not admitted for retained collection",
-                    static_cast<unsigned long long>(run_epoch)
+                    static_cast<unsigned long long>(key)
                 );
                 decline("pmu");
                 return PTO_RUNTIME_ERR_INTERNAL;
@@ -1260,7 +1220,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         } else {
             // The default path keeps its order: the window is opened, then the
             // threads that serve it start.
-            if (!pmu_collector_.begin_run(make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, run_epoch)) {
+            if (!pmu_collector_.begin_run(make_pmu_csv_path(recording), dfx.pmu_event_type, key)) {
                 decline("pmu");
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
@@ -1275,12 +1235,10 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         // whose completion could not be proved is still holding.
         if (scope_stats_collector_.retains_runs()) {
             scope_stats_collector_.start(thread_factory);
-            if (!scope_stats_collector_.run_begin(
-                    run_epoch, dfx.output_prefix, &why, run_metadata.scope_stats_capacity
-                )) {
+            if (!scope_stats_collector_.run_begin(key, recording, &why, run_metadata.scope_stats_capacity)) {
                 LOG_ERROR(
                     "ScopeStats: run %llu was not admitted for retained collection",
-                    static_cast<unsigned long long>(run_epoch)
+                    static_cast<unsigned long long>(key)
                 );
                 decline("scope_stats");
                 return PTO_RUNTIME_ERR_INTERNAL;
@@ -1288,7 +1246,7 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         } else {
             // The host window opens before its collector threads start;
             // producer state is initialized at this run's device entry.
-            scope_stats_collector_.begin_run(run_epoch, run_metadata.scope_stats_capacity);
+            scope_stats_collector_.begin_run(key, run_metadata.scope_stats_capacity);
             scope_stats_collector_.start(thread_factory);
         }
     }
@@ -1300,30 +1258,69 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
     return 0;
 }
 
-// The terminal bank a run publishes into is the one its epoch acquired, not the
-// one its run-resource set is numbered. The banks are a fixed device resource
-// and the sets are as many as the grant allows, so the two counts need not agree
-// for either to be correct.
+// The fixed terminal bank pool is independent of the pipeline slot grant.
+int SimDeviceRunnerBase::arm_dfx_execution(PreparedExecution &prepared, KernelArgs &kernel_args, bool device_dep_gen) {
+    kernel_args.dfx_execution_control = 0;
+    kernel_args.dfx_recording_key = 0;
+    kernel_args.chip_swimlane_run_terminal_bank = 0;
+    kernel_args.dfx_enabled_features =
+        prepared.dfx.device_features(device_dep_gen) & ~dfx_feature_bit(DfxExecutionFeature::CoreSwimlane);
+    if (kernel_args.dfx_enabled_features == 0) return 0;
 
-uint64_t SimDeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch) {
-    // Zero means "publish no snapshot". Every path that cannot resolve a bank —
-    // swimlane off, collector not initialized, no free bank, no run identity —
-    // returns it rather than letting the device derive an address.
-    const int bank = chip_swimlane_collector_.acquire_run_terminal_bank(run_epoch);
-    if (bank < 0) return 0;
-    void *armed = chip_swimlane_collector_.arm_run_terminal_bank(static_cast<uint32_t>(bank), run_epoch);
-    if (armed == nullptr) {
-        // The acquire above took the bank and nothing was armed into it, so no
-        // producer can reach that address and the credit is proved free. Keeping
-        // it would retire one of the three banks per failed arm, and the run
-        // publishing no snapshot is already the reported outcome.
-        chip_swimlane_collector_.release_run_terminal_bank(run_epoch);
-        return 0;
+    if (!dfx_execution_.start(nullptr, {}, {}, [this](std::function<void()> fn) {
+            return create_thread(std::move(fn));
+        })) {
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
-    return reinterpret_cast<uint64_t>(armed);
+    if (prepared.dfx_recording_key == 0) prepared.dfx_recording_key = dfx_execution_.allocate_recording_key();
+    const uint64_t key = prepared.dfx_recording_key;
+    if (key == 0) return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    kernel_args.dfx_execution_control = reinterpret_cast<uint64_t>(dfx_execution_.device_pointer());
+    kernel_args.dfx_recording_key = key;
+
+    if (!prepared.dfx.chip_swimlane_enabled()) return 0;
+    const int bank = chip_swimlane_collector_.acquire_run_terminal_bank(key);
+    if (bank < 0) return SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    void *armed = chip_swimlane_collector_.arm_run_terminal_bank(static_cast<uint32_t>(bank), key);
+    if (armed == nullptr) {
+        chip_swimlane_collector_.release_run_terminal_bank(key);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    kernel_args.chip_swimlane_run_terminal_bank = reinterpret_cast<uint64_t>(armed);
+    return 0;
 }
 
-void SimDeviceRunnerBase::undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept {
+bool SimDeviceRunnerBase::open_dfx_execution(const KernelArgs &kernel_args) {
+    return kernel_args.dfx_recording_key == 0 ||
+           dfx_execution_.open(kernel_args.dfx_recording_key, kernel_args.dfx_enabled_features);
+}
+
+int SimDeviceRunnerBase::settle_dfx_execution(uint64_t key) {
+    std::vector<DfxExecutionEndRecord> ends;
+    if (!dfx_execution_.seal(key, simpler::dfx::runs::kCutAckBudgetMs * 8, ends)) {
+        dfx_execution_.abandon(key);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (ends.size() != 1) {
+        LOG_ERROR("Sim DFX recorded %zu execution ends for one Program run", ends.size());
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const auto &end = ends.front();
+    auto enabled = [&end](DfxExecutionFeature feature) {
+        return (end.enabled_features & dfx_feature_bit(feature)) != 0;
+    };
+    bool ok = true;
+    if (enabled(DfxExecutionFeature::ChipSwimlane)) ok = chip_swimlane_collector_.accept_execution_end(end) && ok;
+    // Joining the producers makes END available even on a failed run. Each
+    // collector still checks its own completion proof before publishing.
+    if (enabled(DfxExecutionFeature::ArgsDump)) ok = dump_collector_.settle_execution_end(key, end) && ok;
+    if (enabled(DfxExecutionFeature::Pmu)) ok = pmu_collector_.settle_execution_end(key, end) && ok;
+    if (enabled(DfxExecutionFeature::ScopeStats)) ok = scope_stats_collector_.settle_execution_end(key, end) && ok;
+    if (enabled(DfxExecutionFeature::DepGen)) ok = settle_dep_gen_execution(key, end) && ok;
+    return ok ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+}
+
+void SimDeviceRunnerBase::undo_admission_attempt(const DfxRunConfig &dfx, uint64_t dfx_recording_key) noexcept {
     bool restored = false;
     {
         // Giving an owner's slot back restores the state every waiter already
@@ -1334,7 +1331,7 @@ void SimDeviceRunnerBase::undo_admission_attempt(const DfxRunConfig &dfx, uint64
         // undoing an attempt is the thread that made it; a release on any other
         // thread still advances past this attempt's snapshot.
         simpler::dfx::credit::DiagnosticCreditSignal::SuppressSelfNotify quiet;
-        restored = withdraw_unlaunched_collectors_for_run(dfx, run_epoch);
+        restored = withdraw_unlaunched_collectors_for_run(dfx, dfx_recording_key);
     }
     // An owner that could not give its slot back restored nothing: it
     // quarantined this run or is fatal, and the capacity every waiter last
@@ -1345,7 +1342,11 @@ void SimDeviceRunnerBase::undo_admission_attempt(const DfxRunConfig &dfx, uint64
     if (!restored) credit_signal_.advance();
 }
 
-bool SimDeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept {
+bool SimDeviceRunnerBase::withdraw_unlaunched_collectors_for_run(
+    const DfxRunConfig &dfx, uint64_t dfx_recording_key
+) noexcept {
+    if (dfx_recording_key == 0) return true;
+    dfx_execution_.cancel(dfx_recording_key);
     // Same rule as the onboard base: a launch that submitted nothing leaves an
     // admitted, targetless slot that neither the writer nor a flush can see,
     // and `kMaxOpenEpochs` of them exhaust the capacity the next admission
@@ -1360,14 +1361,14 @@ bool SimDeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunCon
         // Nothing may escape a rollback path, for the reason given below. A
         // throw is not a proof of release, so it settles the way a refusal does.
         try {
-            restored = pmu_collector_.abandon_run(run_epoch) && restored;
+            restored = pmu_collector_.abandon_run(dfx_recording_key) && restored;
         } catch (...) {
             restored = false;
         }
     }
     if (dfx.dump_args_enabled() && dump_collector_.retains_runs()) {
         try {
-            restored = dump_collector_.abandon_run(run_epoch) && restored;
+            restored = dump_collector_.abandon_run(dfx_recording_key) && restored;
         } catch (...) {
             restored = false;
         }
@@ -1377,7 +1378,7 @@ bool SimDeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunCon
         // slot under its own lock, so it has no acknowledgement to fail and no
         // quarantine to report from here.
         try {
-            scope_stats_collector_.abandon_run(run_epoch);
+            scope_stats_collector_.abandon_run(dfx_recording_key);
         } catch (...) {
             restored = false;
         }
@@ -1388,21 +1389,10 @@ bool SimDeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunCon
     // and swimlane off would otherwise keep an export slot no writer and no
     // flush can see — two of them exhaust admission for the runner's life.
     if (dfx.dep_gen_enabled && dep_gen_retains_runs()) {
-        withdraw_dep_gen_run(run_epoch);
+        withdraw_dep_gen_run(dfx_recording_key);
     }
-    if (!dfx.chip_swimlane_enabled()) return restored;
     try {
-        if (chip_swimlane_collector_.retains_runs()) {
-            restored = chip_swimlane_collector_.abandon_run(run_epoch) && restored;
-        } else {
-            // A terminal bank is taken per run whether or not this collector
-            // retains output, so its credit is owed back on the same terms.
-            // Retention decides only whether there is also a retained admission
-            // to withdraw; an ordinary-output run that stopped at NotStarted
-            // submitted nothing, so no producer can hold its bank and the
-            // release is proved rather than assumed.
-            chip_swimlane_collector_.release_run_terminal_bank(run_epoch);
-        }
+        restored = chip_swimlane_collector_.abandon_run(dfx_recording_key) && restored;
     } catch (...) {
         restored = false;
     }
@@ -1432,7 +1422,8 @@ int SimDeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     std::string scope_stats_error;
     std::string dep_gen_error;
     std::string host_graph_error;
-    bool ok = true;
+    const char *transport_error = dfx_execution_.error();
+    bool ok = transport_error == nullptr;
     // Gated on whether this collector has ever retained, not on whether it
     // retains now — the same boundary the onboard runner uses, and the same
     // reason PMU's arm below is ungated. A failure recorded under retention has
@@ -1472,8 +1463,9 @@ int SimDeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     }
     if (ok) return 0;
     if (error != nullptr) {
-        *error = swimlane_error;
-        for (const std::string &part : {dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error}) {
+        *error = transport_error ? transport_error : "";
+        for (const std::string &part :
+             {swimlane_error, dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error}) {
             if (part.empty()) continue;
             if (!error->empty()) *error += "; ";
             *error += part;
@@ -1491,12 +1483,12 @@ void SimDeviceRunnerBase::finish_retained_runs() {
     host_graph_exporter_.finish_retained_runs();
 }
 
-bool SimDeviceRunnerBase::seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept {
+bool SimDeviceRunnerBase::seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept {
     if (!dfx.dep_gen_enabled || !host_graph_exporter_.retains_runs()) return true;
     // The hand-off is passed in rather than called: this base names no runtime
     // symbol, and the weak `take` a device-capturing runtime links reports that
     // there is nothing here to publish.
-    return host_graph_exporter_.seal(run_epoch, dfx.output_prefix, &dep_gen_host_graph_take);
+    return host_graph_exporter_.seal(dfx.output_prefix, &dep_gen_host_graph_take);
 }
 
 void SimDeviceRunnerBase::write_host_phase_records_artifact(const std::string &output_prefix, uint32_t pipeline_slot) {
@@ -1513,7 +1505,7 @@ void SimDeviceRunnerBase::write_host_phase_records_artifact(const std::string &o
 }
 
 void SimDeviceRunnerBase::close_pmu_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!pmu_collector_.retains_runs()) {
         pmu_collector_.quiesce();
@@ -1530,14 +1522,14 @@ void SimDeviceRunnerBase::close_pmu_run_boundary(
     // recovery path clears it, and a producer may then never have reached its
     // own close.
     (void)dfx;
-    pmu_collector_.run_close(run_epoch, device_execution_complete);
+    pmu_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        pmu_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        pmu_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
 int SimDeviceRunnerBase::close_args_dump_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!dump_collector_.retains_runs()) {
         return dump_collector_.close_ordinary_run(device_execution_complete || device_producers_stopped);
@@ -1551,19 +1543,19 @@ int SimDeviceRunnerBase::close_args_dump_run_boundary(
     // Non-zero when the close could not prove this run's published buffers were
     // processed into host-owned storage inside its execution claim. That is an
     // ownership failure, not a file annotation, so it travels out of here.
-    const int rc = dump_collector_.run_close(run_epoch, device_execution_complete);
+    const int rc = dump_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        dump_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        dump_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
     return rc;
 }
 
 void SimDeviceRunnerBase::close_scope_stats_run_boundary(
-    const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!scope_stats_collector_.retains_runs()) {
         scope_stats_collector_.close_ordinary_run(
-            dfx.output_prefix, device_execution_complete || device_producers_stopped
+            dfx.output.directory().string(), device_execution_complete || device_producers_stopped
         );
         return;
     }
@@ -1573,106 +1565,58 @@ void SimDeviceRunnerBase::close_scope_stats_run_boundary(
     // this run's fence and is the whole of this collector's completion proof:
     // without it nothing shared is read and the run produces no artifact.
     (void)dfx;
-    scope_stats_collector_.run_close(run_epoch, device_execution_complete);
+    scope_stats_collector_.run_close(recording_key, device_execution_complete);
     simpler::dfx::runs::settle_failed_run_terminal_bank(
-        scope_stats_collector_, run_epoch, device_execution_complete, device_producers_stopped
+        scope_stats_collector_, recording_key, device_execution_complete, device_producers_stopped
     );
 }
 
 int SimDeviceRunnerBase::teardown_shared_collectors_after_run(
-    const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete,
-    bool device_producers_stopped
+    const DfxRunConfig &dfx, uint32_t pipeline_slot, bool device_execution_complete, bool device_producers_stopped,
+    uint64_t dfx_recording_key
 ) {
-    // The order is fixed by two couplings, not by preference: the host phase
-    // records reach the collector before the swimlane export serializes them,
-    // and each collector drains before it reconciles before it exports.
-    // Diagnostic exports use the per-task output prefix the user set on
-    // CallConfig (CallConfig::validate() enforces non-empty upstream).
-    //
-    // Only ArgsDump's close reports anything here: a retained run whose
-    // published buffers it could not prove processed inside the execution claim
-    // is an ownership failure the caller has to see, because releasing the
-    // claim past one would let the successor reuse an arena whose bytes nobody
-    // copied. Every other collector's close is void, as it was.
+    int swimlane_rc = 0;
     int args_dump_rc = 0;
-    if (dfx.chip_swimlane_enabled() && chip_swimlane_collector_.retains_runs()) {
-        // Both publications precede the epoch's metadata snapshot, which is
-        // what copies them. The extensions belong here for the same reason the
-        // host phase records do: a5's host_build_graph supplies a real
-        // publisher for them at every enabled level, and the collector holds
-        // one copy of the sections for every run it serves.
-        // No bank index is passed: a bank is held by the epoch that acquired it,
-        // so the close resolves its own and settles it there. See the onboard
-        // base for the two proofs that let one be handed on, and
-        // `device_producers_stopped` for the third, which only a simulated
-        // device can supply.
-        simpler::dfx::runs::close_run_boundary(
-            chip_swimlane_collector_, run_epoch, device_execution_complete, device_producers_stopped,
-            [this, pipeline_slot] {
-                publish_host_phase_records_to_swimlane(pipeline_slot);
-                publish_chip_swimlane_runtime_extensions();
-            }
-        );
-        write_host_phase_records_artifact(dfx.output_prefix, pipeline_slot);
-        if (dfx.dump_args_enabled()) {
-            args_dump_rc =
-                close_args_dump_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
-        }
-        if (dfx.pmu_enabled) {
-            close_pmu_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
-        }
-        if (dfx.scope_stats_enabled) {
-            close_scope_stats_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
-        }
-        return args_dump_rc;
-    }
     if (dfx.chip_swimlane_enabled()) {
-        chip_swimlane_collector_.quiesce();
-        chip_swimlane_collector_.read_phase_header_metadata();
-        chip_swimlane_collector_.reconcile_counters();
-        // Only the completion path reads the bank; see the onboard base for why
-        // an incomplete run's snapshot says nothing about that run. Whether the
-        // bank itself comes back is a separate question, and on a simulated
-        // device it has an answer: the producers are this process's AICPU and
-        // AICore threads, and the drain joined every one of them before it got
-        // here.
-        const int bank = chip_swimlane_collector_.run_terminal_bank_of(run_epoch);
-        if (device_execution_complete) {
-            if (bank >= 0) {
-                chip_swimlane_collector_.report_run_terminal_snapshot(static_cast<uint32_t>(bank), run_epoch);
-                chip_swimlane_collector_.release_run_terminal_bank(run_epoch);
-            }
-        } else if (bank >= 0) {
-            if (device_producers_stopped) {
-                // Nothing reads what this run left there — `quiesce` above
-                // stopped the host's readers, and the entries carry their own
-                // epoch, so a survivor is counted as foreign by the next
-                // occupant rather than attributed to it.
-                chip_swimlane_collector_.discard_run_terminal_bank(run_epoch);
-            } else {
-                chip_swimlane_collector_.quarantine_run_terminal_bank(run_epoch);
+        if (dfx_recording_key == 0) {
+            swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
+        } else {
+            simpler::dfx::runs::close_run_boundary(
+                chip_swimlane_collector_, dfx_recording_key, device_execution_complete, device_producers_stopped,
+                [this, pipeline_slot, dfx_recording_key] {
+                    publish_host_phase_records_to_swimlane(pipeline_slot, dfx_recording_key);
+                    publish_chip_swimlane_runtime_extensions(dfx_recording_key);
+                }
+            );
+            // Ordinary callers expect their file when the call returns. Program
+            // retention lets the collector publish asynchronously.
+            if (!chip_swimlane_collector_.retains_runs()) {
+                std::string error;
+                if (!chip_swimlane_collector_.flush_retained_runs(
+                        simpler::dfx::runs::kCutAckBudgetMs * 8, &error, dfx_recording_key
+                    )) {
+                    LOG_ERROR("Chip Swimlane archive failed: %s", error.c_str());
+                    swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
+                }
             }
         }
-        publish_host_phase_records_to_swimlane(pipeline_slot);
-        publish_chip_swimlane_runtime_extensions();
-        chip_swimlane_collector_.export_swimlane_json();
     }
 
     write_host_phase_records_artifact(dfx.output_prefix, pipeline_slot);
 
     if (dfx.dump_args_enabled()) {
         args_dump_rc =
-            close_args_dump_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
+            close_args_dump_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
     }
 
     if (dfx.pmu_enabled) {
-        close_pmu_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
+        close_pmu_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
     }
 
     if (dfx.scope_stats_enabled) {
-        close_scope_stats_run_boundary(dfx, run_epoch, device_execution_complete, device_producers_stopped);
+        close_scope_stats_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
     }
-    return args_dump_rc;
+    return args_dump_rc != 0 ? args_dump_rc : swimlane_rc;
 }
 
 // Whether this runtime's device scheduler dispatches from resolved kernel-entry
@@ -1915,48 +1859,48 @@ void SimDeviceRunnerBase::release_callable_state() {
     aicpu_dlopen_total_ = 0;
 }
 
-bool SimDeviceRunnerBase::every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch) const {
+bool SimDeviceRunnerBase::every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t recording_key) const {
     // The onboard base's reasoning, on the sim runner's own members: an owner
     // with no mapped bank cannot tell two open runs apart whatever its
     // capacity, and an owner with none free declines this round only.
     if (dfx.chip_swimlane_enabled()) {
         if (!chip_swimlane_collector_.can_admit_retained_run()) return false;
-        if (!chip_swimlane_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!chip_swimlane_collector_.has_free_run_terminal_bank()) return false;
     }
     if (dfx.dump_args_enabled()) {
         if (!dump_collector_.device_publishes_run_terminal()) return false;
         if (!dump_collector_.can_admit_retained_run()) return false;
-        if (!dump_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!dump_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     if (dfx.pmu_enabled) {
         if (!pmu_collector_.device_publishes_run_terminal()) return false;
         if (!pmu_collector_.can_admit_retained_run()) return false;
-        if (!pmu_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!pmu_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     // dep_gen's device side exists only where the graph is built on the device,
     // and the collector itself lives on the arch runner — so both the
     // host-orch question and the capacity one are answered through the hook.
-    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(run_epoch)) return false;
+    if (dfx.dep_gen_enabled && !dep_gen_can_admit_joined_run(recording_key)) return false;
     if (dfx.scope_stats_enabled) {
         if (!scope_stats_collector_.device_publishes_run_terminal()) return false;
         if (!scope_stats_collector_.can_admit_retained_run()) return false;
-        if (!scope_stats_collector_.can_take_run_terminal_bank(run_epoch)) return false;
+        if (!scope_stats_collector_.can_take_run_terminal_bank(recording_key)) return false;
     }
     return true;
 }
 
 void SimDeviceRunnerBase::resolve_run_terminal_banks(
-    const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgs &kernel_args
+    const DfxRunConfig &dfx, uint64_t recording_key, KernelArgs &kernel_args
 ) const {
     // Written unconditionally, including the zeroes: the fields mean "this
     // run's bank", and argument storage is reused across runs, so a field left
     // alone would hand a successor its predecessor's address.
     kernel_args.args_dump_run_terminal_bank =
-        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.pmu_run_terminal_bank = dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(run_epoch) : 0;
-    kernel_args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(run_epoch) : 0;
+        dfx.dump_args_enabled() ? dump_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.pmu_run_terminal_bank = dfx.pmu_enabled ? pmu_collector_.run_terminal_bank_address(recording_key) : 0;
+    kernel_args.dep_gen_run_terminal_bank = dfx.dep_gen_enabled ? dep_gen_run_terminal_bank(recording_key) : 0;
     kernel_args.scope_stats_run_terminal_bank =
-        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(run_epoch) : 0;
+        dfx.scope_stats_enabled ? scope_stats_collector_.run_terminal_bank_address(recording_key) : 0;
 }
 
 void SimDeviceRunnerBase::install_credit_release_notifiers() {

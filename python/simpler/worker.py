@@ -97,6 +97,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RUNTIME_ENV_RING_COUNT,
     WorkerType,
     _CallArgumentSnapshot,
+    _ChipRun,
     _decode_buffer_descriptor_wire,
     _DeviceBufferInUse,
     _emit_host_span,
@@ -106,6 +107,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _mailbox_store_i32,
     _mailbox_store_u64,
     _MpiDirectTransportHub,
+    _publish_staged_and_wait_activate,
     _read_control_copy_request,
     _region_vmm_granularity,
     _set_host_span_level_prefix,
@@ -141,6 +143,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -373,6 +376,9 @@ from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
 from .workspace_config import RdmaConfig
 
+_native_mailbox_load_i32 = _mailbox_load_i32
+_native_mailbox_store_i32 = _mailbox_store_i32
+
 # Upper bound on how long the parent waits for every chip's bootstrap mailbox
 # to leave IDLE.  Well above a realistic HCCL init (seconds) but short enough
 # that a hung child fails the suite instead of the CI job timing out.
@@ -435,7 +441,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 8
+_TASK_PROTOCOL_VERSION = 9
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -454,19 +460,17 @@ _OFF_ENTRY_ACCEPTED = 8
 _OFF_ENTRY_PREPARATION_DISPOSITION = 12
 _OFF_ENTRY_GENERATION = 16
 _OFF_ENTRY_FRAME_CONSUMED_GENERATION = 24
-_OFF_ENTRY_RUN_EPOCH = 32
-_OFF_ENTRY_PROTOCOL = 40
-_OFF_ENTRY_RUN_ID = 48
-_OFF_ENTRY_SLOT_ID = 56
-_OFF_ENTRY_LEASE_GENERATION = 64
-_OFF_ENTRY_DISPATCH_ID = 72
-_OFF_ENTRY_TASK_SLOT = 80
-_OFF_ENTRY_GROUP_INDEX = 88
-_OFF_ENTRY_GROUP_SIZE = 96
-_OFF_ENTRY_ERROR_TEXT = 104
-# Appended after the text so no field above it moves: the run-resource sets the
-# child reports it can hold, published atomically before physical END and with
-# semantic terminal. A count of identities; zero means no capacity report.
+_OFF_ENTRY_PROTOCOL = 32
+_OFF_ENTRY_RUN_ID = 40
+_OFF_ENTRY_SLOT_ID = 48
+_OFF_ENTRY_LEASE_GENERATION = 56
+_OFF_ENTRY_DISPATCH_ID = 64
+_OFF_ENTRY_TASK_SLOT = 72
+_OFF_ENTRY_GROUP_INDEX = 80
+_OFF_ENTRY_GROUP_SIZE = 88
+_OFF_ENTRY_ERROR_TEXT = 96
+# The child publishes the number of run-resource sets it can hold atomically
+# before physical END and with semantic terminal. Zero means no capacity report.
 _OFF_ENTRY_ADMISSIBLE_SETS = _OFF_ENTRY_ERROR_TEXT + MAILBOX_ERROR_MSG_SIZE
 _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
@@ -518,6 +522,7 @@ _TASK_FAILED = 10
 _ACTIVATE = 11
 _PREPARE_READY = 12
 _TASK_ENDED = 13
+_ACTIVE_PREPARE_READY = 14
 
 
 def _assert_mailbox_wire_constants() -> None:
@@ -546,6 +551,7 @@ def _assert_mailbox_wire_constants() -> None:
         "TASK_FAILED": _TASK_FAILED,
         "ACTIVATE": _ACTIVATE,
         "PREPARE_READY": _PREPARE_READY,
+        "ACTIVE_PREPARE_READY": _ACTIVE_PREPARE_READY,
     }
     dispositions = {
         "NONE": _DISPOSITION_NONE,
@@ -602,7 +608,6 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_FRAME_CONSUMED_GENERATION,
             MAILBOX_RUN_ENTRY_OFFSETS["frame_consumed_generation"],
         ),
-        "entry.run_epoch": (_OFF_ENTRY_RUN_EPOCH, MAILBOX_RUN_ENTRY_OFFSETS["run_epoch"]),
         "entry.protocol": (_OFF_ENTRY_PROTOCOL, MAILBOX_RUN_ENTRY_OFFSETS["protocol"]),
         "entry.run_id": (_OFF_ENTRY_RUN_ID, MAILBOX_RUN_ENTRY_OFFSETS["run_id"]),
         "entry.slot_id": (_OFF_ENTRY_SLOT_ID, MAILBOX_RUN_ENTRY_OFFSETS["slot_id"]),
@@ -4209,6 +4214,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             provenance: _DispatchProvenance
             activated: bool
             digest: bytes
+            prepare_front: bool = False
             chip_run: Any = None
             launched_published: bool = False
             ended_published: bool = False
@@ -4312,6 +4318,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     provenance=staged_provenance,
                     activated=frame_state in (_TASK_READY, _ACTIVATE),
                     digest=digest,
+                    prepare_front=frame_state == _ACTIVE_PREPARE_READY,
                 )
                 staged.pending_args = args  # type: ignore[attr-defined]
             except Exception as e:  # noqa: BLE001
@@ -4328,7 +4335,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             release_request_frame(frame_index, entry_addr, frame_generation)
             return staged
 
-        def submit_run(staged: _StagedRun) -> None:
+        def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
             _protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
             # The bytes were decoded into the wire TaskArgs while the frame was still held; those
             # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
@@ -4376,6 +4383,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
+                if getattr(staged, "prepare_front", False):
+                    staged.chip_run._prepare_front()
             except RunPreparationRefused:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
@@ -4388,8 +4397,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
             _write_entry_error(staged.entry_buf, 0, "")
-            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             staged.published_disposition = disposition
+            if defer_staged_publish:
+                return
+            _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             if staged.activated:
                 activate_run(staged)
 
@@ -4548,7 +4559,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         def reject_terminal_frames():
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                if state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
+                if state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
                     staged = stage_request(frame_index, state)
                     if staged is not None:
                         fail_run(staged, shutdown_message)
@@ -4634,7 +4645,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 invalid_header: str | None = None
                 for frame_index in range(MAILBOX_REQUEST_FRAMES):
                     frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
+                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
                         try:
                             staged = stage_request(frame_index, frame_state)
                         except _RequestHeaderInvalid as header_error:
@@ -4652,12 +4663,23 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if not activate_pending_runs():
                     break
 
-                for staged in sorted(new_runs, key=lambda run: run.identity[4]):
+                ordered_new_runs = sorted(new_runs, key=lambda run: run.identity[4])
+                fast_cohort_wait = (
+                    len(ordered_new_runs) == 1
+                    and not staged_runs
+                    and ordered_new_runs[0].prepare_front
+                    and not ordered_new_runs[0].activated
+                    and _mailbox_load_i32 is _native_mailbox_load_i32
+                    and _mailbox_store_i32 is _native_mailbox_store_i32
+                )
+                broke_on_fast_activate = False
+                for staged in ordered_new_runs:
                     if ccu_terminal_requested:
                         fail_run(staged, shutdown_message)
                         continue
+                    defer_publish = fast_cohort_wait
                     try:
-                        submit_run(staged)
+                        submit_run(staged, defer_staged_publish=defer_publish)
                     except Exception as e:  # noqa: BLE001
                         message = _format_exc(f"chip_process dev={device_id}: chip run submit", e)
                         if staged.uses_ccu:
@@ -4666,8 +4688,45 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             shutdown_message = message
                         fail_run(staged, message)
                     else:
-                        if not staged.cancelled_before_launch:
-                            staged_runs[staged.index] = staged
+                        if staged.cancelled_before_launch:
+                            continue
+                        staged_runs[staged.index] = staged
+                        if defer_publish:
+                            if staged.published_disposition != _NATIVE_PREPARED or not isinstance(
+                                staged.chip_run, _ChipRun
+                            ):
+                                _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
+                                continue
+                            direct_activate = staged.ccu_binding is None
+                            try:
+                                outcome = _publish_staged_and_wait_activate(
+                                    staged.chip_run,
+                                    mailbox_addr,
+                                    state_addr,
+                                    shutdown_addr,
+                                    staged.entry_addr,
+                                    staged.identity,
+                                    direct_activate,
+                                )
+                            except Exception as e:  # noqa: BLE001
+                                staged.activated = True
+                                if (
+                                    direct_activate
+                                    and import_registry.host_mappings is not None
+                                    and not staged.chip_run._owner_recovery_required
+                                ):
+                                    import_registry.host_mappings.release(staged.identity)
+                                shutdown_message = _format_exc(f"chip_process dev={device_id}: native activation", e)
+                                broke_on_fast_activate = True
+                                break
+                            if outcome == 2:
+                                staged.activated = True
+                                staged.native_activated = True
+                            elif outcome == 1 and not activate_pending_runs():
+                                broke_on_fast_activate = True
+                                break
+                if broke_on_fast_activate:
+                    break
 
                 if ccu_terminal_requested:
                     break
@@ -4773,7 +4832,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     # the scan before entering the stream-wide observer, which
                     # would otherwise prevent this thread from staging it.
                     if any(
-                        _mailbox_load_i32(address + _OFF_STATE) in (_TASK_READY, _PREPARE_READY, _ACTIVATE)
+                        _mailbox_load_i32(address + _OFF_STATE)
+                        in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
                         for address in frame_addrs
                     ):
                         break
@@ -8929,7 +8989,14 @@ class Worker:
             self._chip_worker._validate_execution_context()
 
     @contextlib.contextmanager
-    def _operation_lease(self, api: str, *, requires_execution_context: bool = True, allow_continuation: bool = False):
+    def _operation_lease(
+        self,
+        api: str,
+        *,
+        requires_execution_context: bool = True,
+        allow_continuation: bool = False,
+        retiring_export: bool = False,
+    ):
         """Admit an operation onto a READY worker and hold a lease for its whole
         duration, so a concurrent close() drains it before teardown.
 
@@ -8945,6 +9012,8 @@ class Worker:
         Current-context validation runs outside the lifecycle lock while the
         lease pins the native tree. Only pure source-descriptor queries opt out;
         refusal releases the temporary lease before the operation body starts.
+        An existing export can retire after an ordered cleanup or delegated
+        region failure while the Worker and its control channel admit commands.
         """
         _check_domain_initializer_context(self, api)
         tid = threading.get_ident()
@@ -8959,12 +9028,12 @@ class Worker:
             if session is not None and session.job_failed is not None and session.job_failed():
                 if not (allow_continuation and self._lease_depth.get(tid, 0) > 0):
                     raise RuntimeError(f"Worker.{api}: direct MPI job is closing after a remote L2 failure")
-            if self._ordered_cleanup_error is not None:
+            if self._ordered_cleanup_error is not None and not retiring_export:
                 raise RuntimeError(
                     f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
                     "unreclaimed and no further work is admitted; close() it"
                 ) from self._ordered_cleanup_error
-            if self._delegated_session_fatal is not None:
+            if self._delegated_session_fatal is not None and not retiring_export:
                 raise RuntimeError(
                     f"Worker.{api}: delegated-region session is fatal and no further work is admitted; "
                     "close this Worker"
@@ -11296,7 +11365,7 @@ class Worker:
         if device_ids:
             _require_matching_pids(self._chip_shms, self._chip_pids, "chip")
             for shm, pid, granted_sets in zip(self._chip_shms, self._chip_pids, self._chip_run_resource_set_counts):
-                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets)
+                dw.add_next_level_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid, granted_sets, True)
 
         # Register Worker children as NEXT_LEVEL (L4+)
         if self._next_level_shms and not hasattr(dw, "add_next_level_worker_at"):
@@ -14808,6 +14877,10 @@ class Worker:
         self._domain_members: dict[_DomainAllocationKey, set[CanonicalIdentity]] = {}
         self._mpi_device_allocations: set[CanonicalIdentity] = set()
         self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
+        self._unpublished_mpi_allocations: dict[int, set[tuple[int, int]]] = {}
+        # Each L2 issues increasing buffer IDs within its session. None fences
+        # further allocations after a reply leaves the new allocation unidentified.
+        self._last_mpi_allocation_id: dict[int, int | None] = {}
         # Guards every device-allocation table. Entry points take it (`_require_device_capability`,
         # `_device_worker_for`, `_child_prov_check_dispatch`, `_drop_domain_allocs`); the `_locked`
         # helpers and the record/drop-one helpers assume the caller holds it. It is not reentrant,
@@ -14853,6 +14926,27 @@ class Worker:
                 )
             self._device_buffer_source._check_context()
             return BufferLocation(self._device_buffer_source)
+
+    def register_device_storage(
+        self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
+    ) -> Buffer:
+        """Retain a native allocation owner on a borrowed direct L2 A2/A3 Worker.
+
+        Pass a simpler.NativeStorage capsule for the entire allocation, not a
+        Tensor view. Close the returned source after the last proven use.
+        """
+        source = self.device_location._source
+        registration = _NativeRegistration(self, owner)
+        try:
+            with self._operation_lease("register_device_storage"):
+                return source.wrap(address, nbytes, access, native_owner=registration)
+        except BaseException as primary:
+            if registration.identity is not None:
+                try:
+                    source.rollback_registration(registration.identity)
+                except BaseException as cleanup:
+                    raise primary from cleanup
+            raise
 
     def _attach_source_buffers_locked(self, args: Any) -> tuple[CanonicalIdentity, ...]:
         """Reserve source uses and install consumer snapshots under the chip/provenance locks."""
@@ -15458,9 +15552,7 @@ class Worker:
             identity = self._burn_buffer_identity()
             with self._child_prov_worker_lock(worker_id):
                 if self._is_remote_chip(worker_id):
-                    if exportable:
-                        raise NotImplementedError("exportable device memory requires a local mailbox chip")
-                    return self._allocate_mpi_device_buffer(worker_id, nbytes, identity)
+                    return self._allocate_mpi_device_buffer(worker_id, nbytes, identity, exportable=exportable)
                 if exportable:
                     ptr = self._allocate_exportable(identity, nbytes, worker_id)
                 elif self.level == 2:
@@ -15482,26 +15574,100 @@ class Worker:
                     self._record_device_alloc(handle)
         return handle
 
-    def _allocate_mpi_device_buffer(self, worker_id: int, nbytes: int, identity: CanonicalIdentity) -> Buffer:
+    def _free_unpublished_mpi_allocation(self, worker_id: int, reference: tuple[int, int]) -> None:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
-        reply = self._mpi_device_control(worker_id, ControlName.ALLOC_L2_DEVICE_BUFFER, struct.pack("<Q", nbytes))
-        buffer_id, generation = struct.unpack("<QQ", reply)
-        if not buffer_id or not generation:
-            raise RuntimeError("invalid Direct MPI device allocation reply")
-        handle = Buffer(
-            identity=identity,
-            address_space=AddressSpace.DEVICE,
-            access=AccessMode.READWRITE,
-            backend_kind=BackendKind.REMOTE_SIDECAR,
-            nbytes=nbytes,
-            owner_worker_id=worker_id,
-            _remote_ref=(buffer_id, generation),
-        )
+        self._mpi_device_control(worker_id, ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", worker_id, *reference))
+        self._unpublished_mpi_allocations[worker_id].remove(reference)
+
+    def _allocate_mpi_device_buffer(
+        self, worker_id: int, nbytes: int, identity: CanonicalIdentity, *, exportable: bool
+    ) -> Buffer:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        expected_device = None
+        if exportable:
+            session = self._mpi_direct_session
+            assert session is not None
+            spec = next(spec for spec in self._mpi_direct_worker_specs if spec.worker_id == worker_id)
+            topology = session.topology
+            if topology.deployment_host(session.parent_rank) != topology.deployment_host(spec.rank):
+                raise ValueError("exportable Direct MPI buffers require the owner L2 on the same host")
+            if spec.platform != "a2a3":
+                raise NotImplementedError("exportable Direct MPI buffers require A2/A3 onboard")
+            if nbytes == 0:
+                raise ValueError("exportable Direct MPI buffers must be nonempty")
+            expected_device = spec.device_ids[0]
+            command = ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
+        else:
+            command = ControlName.ALLOC_L2_DEVICE_BUFFER
+
+        # The caller holds the owner's device lock.
+        last_id = self._last_mpi_allocation_id.get(worker_id, 0)
+        if last_id is None:
+            raise RuntimeError(f"Direct MPI allocation is unconfirmed on worker {worker_id}; close the Worker")
+
+        # Retry an unconfirmed free
+        # before allocating again while the command route is healthy. A FREE
+        # reply timeout fails the MPI transport and leaves cleanup to teardown.
+        unpublished = self._unpublished_mpi_allocations.setdefault(worker_id, set())
+        for reference in tuple(unpublished):
+            self._free_unpublished_mpi_allocation(worker_id, reference)
+        reply = self._mpi_device_control(worker_id, command, struct.pack("<Q", nbytes))
+        reply_bytes = _buffer_export._MPI_ALLOC_REPLY.size if exportable else struct.calcsize("<QQ")
+        if len(reply) != reply_bytes:
+            self._last_mpi_allocation_id[worker_id] = None
+            raise RuntimeError("invalid Direct MPI device allocation reply size; allocation is unconfirmed")
+        reference = struct.unpack_from("<QQ", reply)
+        buffer_id, generation = reference
+        if buffer_id <= last_id or not generation:
+            self._last_mpi_allocation_id[worker_id] = None
+            raise RuntimeError("invalid Direct MPI device allocation reference; allocation is unconfirmed")
+
+        # A validated new reference can be rolled back if its VMM metadata is unusable.
+        self._last_mpi_allocation_id[worker_id] = buffer_id
+        unpublished.add(reference)
+        try:
+            allocation = None
+            if exportable:
+                _, _, shareable_handle, mapping_bytes, device_id = _buffer_export._MPI_ALLOC_REPLY.unpack(reply)
+                if device_id != expected_device or mapping_bytes < nbytes:
+                    raise RuntimeError(
+                        "Direct MPI VMM allocation does not match the selected device or requested extent"
+                    )
+                allocation = _buffer_export._AllocationInfo(0, shareable_handle, mapping_bytes, device_id)
+            handle = Buffer(
+                identity=identity,
+                address_space=AddressSpace.DEVICE,
+                access=AccessMode.READWRITE,
+                backend_kind=BackendKind.REMOTE_SIDECAR,
+                nbytes=nbytes,
+                owner_worker_id=worker_id,
+                _remote_ref=reference,
+            )
+        except BaseException as error:
+            try:
+                self._free_unpublished_mpi_allocation(worker_id, reference)
+            except Exception as rollback_error:
+                raise error from rollback_error
+            raise
         with self._child_prov_lock:
             self._record_device_alloc(handle)
             self._mpi_device_allocations.add(identity)
+            if allocation is not None:
+                self._vmm_buffers[identity] = allocation
+        unpublished.remove(reference)
         return handle
+
+    def _mpi_vmm_lease(self, worker_id: int, buffer: Buffer, token: int, *, retain: bool) -> None:
+        """Send a lease command while the caller holds admission and the device lock."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        assert buffer._remote_ref is not None
+        payload = _buffer_export._MPI_LEASE_REQUEST.pack(*buffer._remote_ref, token, int(retain))
+        reply = self._mpi_device_control(worker_id, ControlName.LEASE_L2_DEVICE_BUFFER, payload)
+        if reply:
+            raise RuntimeError("Direct MPI VMM lease reply must be empty")
 
     def _vmm_request(
         self,
@@ -15513,21 +15679,21 @@ class Worker:
         *,
         retiring: bool = False,
     ) -> tuple[int, int, int, int, int]:
+        """Send a VMM command while the caller holds admission and the device lock."""
         payload = _buffer_export._CONTROL_FRAME.pack(operation, base, size, token, 0)
-        with self._device_control_admission("VMM buffer"):
-            if self.level == 2:
-                assert self._chip_worker is not None
-                reply = _buffer_export._handle_command(self._chip_worker, payload)
-            else:
-                assert self._worker is not None
-                reply = self._worker.control_payload(
-                    WorkerType.NEXT_LEVEL,
-                    worker_id,
-                    _CTRL_BUFFER_EXPORT,
-                    payload,
-                    self._py_control_timeout_s,
-                    retiring=retiring,
-                )
+        if self.level == 2:
+            assert self._chip_worker is not None
+            reply = _buffer_export._handle_command(self._chip_worker, payload)
+        else:
+            assert self._worker is not None
+            reply = self._worker.control_payload(
+                WorkerType.NEXT_LEVEL,
+                worker_id,
+                _CTRL_BUFFER_EXPORT,
+                payload,
+                self._py_control_timeout_s,
+                retiring=retiring,
+            )
         return _buffer_export._CONTROL_FRAME.unpack(reply)
 
     def _allocate_exportable(self, identity: CanonicalIdentity, nbytes: int, worker_id: int) -> int:
@@ -15554,8 +15720,9 @@ class Worker:
         """
         if isinstance(buffer, FixedMemoryAddress):
             raise ValueError("fixed memory windows cannot be exported")
-        worker_id = self._device_worker_for(buffer.identity, api="export_buffer")
-        with self._operation_lease("export_buffer"), self._child_prov_worker_lock(worker_id):
+        api = "export_buffer"
+        worker_id = self._device_worker_for(buffer.identity, api=api)
+        with self._operation_lease(api), self._device_control_admission(api), self._child_prov_worker_lock(worker_id):
             with self._child_prov_lock:
                 registered = self._require_freeable(buffer, api="export_buffer")
                 if _encode_buffer_descriptor_wire(buffer.to_descriptor()) != _encode_buffer_descriptor_wire(
@@ -15580,9 +15747,12 @@ class Worker:
                 lease = _buffer_export._ExportLease(exported)
                 self._buffer_exports[exported.token] = lease
             try:
-                self._vmm_request(
-                    worker_id, _buffer_export._ControlOp.RETAIN, registered.base, registered.nbytes, exported.token
-                )
+                if registered.identity in self._mpi_device_allocations:
+                    self._mpi_vmm_lease(worker_id, registered, exported.token, retain=True)
+                else:
+                    self._vmm_request(
+                        worker_id, _buffer_export._ControlOp.RETAIN, registered.base, registered.nbytes, exported.token
+                    )
             except Exception as error:
                 raise _buffer_export.BufferExportError(exported) from error
             lease.retain_confirmed = True
@@ -15593,29 +15763,43 @@ class Worker:
 
         Call only after external accesses finish, registrations are removed and consumer
         unmapping succeeds. If the control reply is lost, the lease remains outstanding.
-        For BufferExportError.exported, first confirm the idempotent RETAIN before RELEASE.
+        Direct MPI retires the exact token even if the RETAIN reply was lost.
         A timed-out mailbox retains its original payload until the matching reply arrives.
         Retirement reconciles that reply without replay; computation stays poisoned and the
         Worker must be closed before replacing it. A still-unresolved command keeps refusing.
+        After an ordered cleanup or delegated region failure, retire the export
+        outside the orchestration callback, once outstanding runs have settled.
         """
         descriptor = _decode_buffer_descriptor_wire(exported.descriptor)
-        worker_id = self._device_worker_for(descriptor.identity, api="release_export")
-        with self._operation_lease("release_export"), self._child_prov_worker_lock(worker_id):
+        api = "release_export"
+        worker_id = self._device_worker_for(descriptor.identity, api=api)
+        with (
+            self._operation_lease(api, retiring_export=True),
+            self._device_control_admission(api, retiring_export=True),
+            self._child_prov_worker_lock(worker_id),
+        ):
             lease = self._buffer_exports.get(exported.token)
             if lease is None or lease.exported != exported:
                 raise ValueError(f"release_export: token {exported.token} does not name a matching live export")
-            if not lease.retain_confirmed:
-                allocation = self._vmm_buffers[descriptor.identity]
-                self._vmm_request(
-                    worker_id,
-                    _buffer_export._ControlOp.RETAIN,
-                    allocation.base,
-                    descriptor.nbytes,
-                    exported.token,
-                    retiring=True,
-                )
-                lease.retain_confirmed = True
-            self._vmm_request(worker_id, _buffer_export._ControlOp.RELEASE, 0, token=exported.token, retiring=True)
+            if descriptor.identity in self._mpi_device_allocations:
+                with self._child_prov_lock:
+                    registered = self._child_alloc.get(descriptor.identity)
+                    if registered is None:
+                        raise RuntimeError("release_export: allocation vanished while the lease was open")
+                self._mpi_vmm_lease(worker_id, registered, exported.token, retain=False)
+            else:
+                if not lease.retain_confirmed:
+                    allocation = self._vmm_buffers[descriptor.identity]
+                    self._vmm_request(
+                        worker_id,
+                        _buffer_export._ControlOp.RETAIN,
+                        allocation.base,
+                        descriptor.nbytes,
+                        exported.token,
+                        retiring=True,
+                    )
+                    lease.retain_confirmed = True
+                self._vmm_request(worker_id, _buffer_export._ControlOp.RELEASE, 0, token=exported.token, retiring=True)
             with self._hierarchical_start_cv:
                 del self._buffer_exports[exported.token]
 
@@ -15826,13 +16010,15 @@ class Worker:
         to here exist now*. Raises ``RuntimeError`` when a promised file is
         missing, when a child reports a failure, or when the wait ran out.
 
+        Ascend Device files for one execution share a directory under the call
+        prefix, ``recording_N/execution_M/``. Host files stay at the call prefix.
+
         Each retaining collector reports completion according to its output format:
 
         - the **chip swimlane** artifact carries its own verdict, so a
           published partial counts as success — the file says it is partial.
-          A fatal collector fails this call even when no epoch carries a
-          verdict yet: a writer that dies before sealing anything leaves no
-          row and no file.
+          A fatal collector fails this call even if the writer dies before
+          sealing its first execution and leaves no row or file.
         - **A5 Core Swimlane** waits for the raw capture file from each retired
           execution. A rejected cursor range or a publication failure
           fails the flush. A continuous capture uses best-effort ring data.
@@ -15845,14 +16031,11 @@ class Worker:
           to have produced no records writes no file and is still a success,
           which is why the file's absence does not distinguish an empty run
           from a failed one either.
-        - **args dump** publishes a payload file and a manifest per run, and
-          the manifest carries the run's verdict. A published manifest is still
-          a failure for this call when the run lost a record on the host, when
-          the device dropped one, or when its completeness could not be
-          proved — the manifest says so with ``counts_unknown``. Its failures
-          are sticky for the device runner's life too, and deleting the
-          evidence files does not clear them. A run's payload file may exist
-          and still be growing; the manifest is what publication produces.
+        - **args dump** publishes ``args_dump/args_dump.json`` after finishing
+          the optional payload. Check the manifest for the run's verdict.
+          This call fails if the host or device lost a record or the manifest
+          reports ``counts_unknown``. Failures persist for the lifetime of the
+          device runner, even if the files are deleted.
         - **scope stats** publishes ``scope_stats/scope_stats.jsonl`` per run,
           and is stricter than the swimlane: a lost record, a device fatal or a
           count it cannot know each fail this call even though the file exists.
@@ -16868,7 +17051,7 @@ class Worker:
         native = self._orch._o if self._orch is not None else None
         return direct_control(self, native, f"Worker.{api}")
 
-    def _device_control_admission(self, api: str):
+    def _device_control_admission(self, api: str, *, retiring_export: bool = False):
         """Ordering for one device-memory command that reaches a child outside any TaskSlot.
 
         L2 owns its chip in-process and has no orchestrator to be ordered against,
@@ -16876,10 +17059,12 @@ class Worker:
         """
         if self.level == 2:
             return contextlib.nullcontext()
+        if retiring_export and _callback_frame_for(self) is None:
+            return self._control_reservation(f"Worker.{api}", retiring_export=True)
         return self._control_admission(api)
 
     @contextlib.contextmanager
-    def _control_reservation(self, api: str):
+    def _control_reservation(self, api: str, *, retiring_export: bool = False):
         """Reserve this worker for one command that belongs to no run.
 
         A device memory, copy, or remote control operation outside a graph callback
@@ -16903,12 +17088,12 @@ class Worker:
             return
         with self._submit_mu.shared():
             with self._hierarchical_start_cv:
-                if self._ordered_cleanup_error is not None:
+                if self._ordered_cleanup_error is not None and not retiring_export:
                     raise RuntimeError(
                         f"{api}: a prior run's ordered cleanup failed, so this worker's device state is "
                         "unreclaimed and no further work is admitted; close() it"
                     ) from self._ordered_cleanup_error
-                if self._delegated_session_fatal is not None:
+                if self._delegated_session_fatal is not None and not retiring_export:
                     raise RuntimeError(
                         f"{api}: delegated-region session is fatal and no further work is admitted; close this Worker"
                     ) from self._delegated_session_fatal
@@ -18969,6 +19154,8 @@ class Worker:
 
         self._vmm_buffers.clear()
         self._pending_device_frees.clear()
+        self._unpublished_mpi_allocations.clear()
+        self._last_mpi_allocation_id.clear()
 
     def _retire_abandoned_domain_uses(self) -> None:
         """Settle retained domains whose native tree has been torn down."""

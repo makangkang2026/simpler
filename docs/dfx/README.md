@@ -17,6 +17,51 @@ Analysis CLIs that consume these outputs are documented in
 | [DFX Backpressure](backpressure-design.md) | Per-lane block-on-contention across collectors |
 | [DFX Buffer Capacity Audit (a2a3)](dfx-buffer-capacity-audit.md) | Per-buffer capacity accounting and overflow behavior |
 
+## Ascend output layout
+
+For Device diagnostics, the Host service reserves `recording_N` under the
+call prefix for each Program submission or Kernel recording. For L3, that
+prefix includes `rankN/dN`. All enabled Device collectors share one
+`execution_M` directory for each actual execution.
+
+```text
+<output_prefix>/
+├── deps.json                         # Host graph (HBG)
+├── name_map_<case>.json              # Host function names
+└── recording_N/
+    ├── host_preparation.json         # Kernel Chip Swimlane, once if present
+    └── execution_M/
+        ├── chip_swimlane_records.json
+        ├── core_swimlane/core_swimlane.bin  # A5 hardware
+        ├── pmu.csv
+        ├── args_dump/
+        ├── scope_stats/scope_stats.jsonl
+        └── deps.json                 # Device graph (TMR)
+```
+
+The tree shows possible outputs across features and runtimes. The service
+uses exclusive directory creation to reserve an available number `N`.
+The Device END record supplies `M`, which can have gaps. Replays share one
+recording and have distinct execution directories. A capture without replay
+creates no execution directory. It creates a recording directory only if
+there is Host preparation data to save.
+Host logs and dispatch metadata stay at the call prefix. Retained collection
+uses the same layout.
+
+For Program traces the converter first looks for the execution's own
+`deps.json` (TMR). If several recordings share an L2 prefix, select the
+matching Host files with `--deps-json` and `--func-names`. For L3 the
+converter checks the dispatch metadata before loading the Host files.
+Kernel replays reference the recording's Host preparation separately.
+
+## Native Kernel diagnostics
+
+Each Device execution publishes one shared END. The Host service checks each
+enabled collector's buffers against that END, writes the execution's files and
+releases its storage while the model is still usable. This applies to caller
+streams and replay. For ordering, flush, failure behavior and the list of
+supported collectors, see the [native capture contract](../design/native-capture-common-contract.md#support-and-qualification-limits).
+
 ## Timing and scheduling
 
 | Document | What it covers |
@@ -46,11 +91,11 @@ Analysis CLIs that consume these outputs are documented in
 ## Core Swimlane on A5 hardware
 
 Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support Core Swimlane hardware
-capture. Pass `--enable-core-swimlane` to a scene test, or set
+capture in Program Mode. Pass `--enable-core-swimlane` to a scene test, or set
 `CallConfig.enable_core_swimlane = True` and provide an output prefix. The runtime
-publishes one `core_swimlane/raw/run_<epoch>/core_swimlane.bin` per enabled run. The
-file contains the raw samples, per-core lengths and types, clock frequencies and
-completeness information.
+publishes `core_swimlane/core_swimlane.bin` in the execution directory. The
+file contains the raw samples, per-core lengths and types, clock frequencies,
+completeness information, the recording key and the device execution sequence.
 
 Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
@@ -62,12 +107,16 @@ capture if the samples on its busiest sub-core exceed the default capacity.
 Requesting a different explicit size on a later enabled run returns an error.
 Use a new worker to change the size.
 
-The first Core Swimlane request allocates the device buffers and opens the HAL channels.
+The first Core Swimlane request establishes a shared ring pool and opens the HAL channels.
+The service arms the sampler on the first ring set before the first AICore worker launch.
+At entry, the AICPU acquires the ring set, tags the capture with the device execution
+sequence and redirects the sampler for later executions. The common DFX execution end
+identifies the ring set for the collector. The collector returns its credit after readback
+and file publication.
 An ordinary worker uses one set. A worker with `collect_across_runs=True` reserves
 two sets on the first request. Each set holds one run. Its rings consume
 `physical_subcores × (ring_size_mib × 1 MiB + 64 KiB)` of GM, plus a small
-address table, snapshots and per-core status. The paired GM allocation also
-reserves a 4-byte stop acknowledgement beyond both rings. With 108 sub-cores and the default
+address table, snapshots and per-core status. The shared control stores a stop acknowledgement. With 108 sub-cores and the default
 size, the rings use 438.75 MiB per set or 877.5 MiB for two sets, before alignment.
 Subsequent runs reuse these allocations and the open channels until worker teardown.
 The paired allocation can include alignment padding so a live base switch changes a
@@ -88,8 +137,8 @@ pointer and byte count after its handshake and before its first business kernel
 can be dispatched. Task sampling starts from that cursor even if setup samples
 have already wrapped the ring. In retained mode the first configuration enables
 `GLOBAL_EN`. At retirement the collector records the end cursor and leaves the
-sampler running. The next collected run carries its GM slot in the business AICPU
-launch. One thread switches GM before the entry gate releases the schedulers. Each
+sampler running. The next collected run takes the other ring set from the shared pool.
+One thread switches GM before the entry gate releases the schedulers. Each
 participating core then records a fresh start cursor after handshake. Samples
 written between the two windows can be discarded.
 Only session teardown clears `GLOBAL_EN` on the verified cores.
@@ -141,11 +190,11 @@ even if transport completed. The capture file still contains diagnostic metadata
 A healthy worker can collect again on its next run.
 
 After the runtime has finished publishing the capture, use the Core Swimlane tool
-and the A5 decoder built with that tool to decode it offline. Set `OUTPUT_PREFIX`
-to the capture's output prefix. This command decodes run epoch 1.
+and the A5 decoder built with that tool to decode it offline. This example
+selects execution 1 in recording 0 under the chosen `OUTPUT_PREFIX`.
 
 ```bash
-python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/core_swimlane/raw/run_1/core_swimlane.bin" \
+python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/recording_0/execution_1/core_swimlane/core_swimlane.bin" \
     --decoder-library build/lib/a5/onboard/tensormap_and_ringbuffer/libhost_runtime.so
 ```
 

@@ -7,10 +7,13 @@ For A5 Scalar scheduling, apply the [shared hardware and scheduling premises](..
 
 ## Owners and backing
 
-A prepared execution refers to immutable `PreparedRunResources`; the runner
-separately tracks `PreparedRunUse` obligations. Destroying a Host run does not
-remove an unresolved device, queued-wait, binding or external-use obligation.
-A completed execution is not authorization to destroy a model's backing.
+Each prepared execution owns a `PreparedRunUse` that retains its immutable
+`PreparedRunResources`. The execution moves from preparation to launch with
+the same use. Wait consumption and Host observation update that use directly,
+even when another execution has identical metadata. The runner retains each
+unresolved use through device completion, queued waits, copyback, binding
+release and Host cleanup. External owners can still retain the backing after
+these obligations end.
 
 | Resource | Ownership and last use |
 | -------- | ---------------------- |
@@ -35,12 +38,17 @@ without a declared direction keep their device storage until readback. The next
 call can overwrite the input once device execution has been proved complete and
 the block has no remaining references.
 
-The read-only input cache is owned by the workspace ledger. A parked prepare
-returns input staging if it has yet to save a graph. A saved graph keeps its
-input backing through the retry, which takes over the input reference under its
-own epoch. Abandoning the saved graph returns the reference. A proved
-execution retirement lets another prepare reuse the input while the original
-output is still pending. All slots can borrow the smallest fitting idle input
+Each managed native run owns a workspace record. Its blocks and any admission
+waiters share that record, so a late observation updates only the original
+run even after another call takes its slot. Execution retirement requires
+proof of completion. It returns scratch and read-only inputs while the run
+keeps writable HOST staging through copyback and binding release. Destruction
+with incomplete proof quarantines every block the run still holds.
+
+A parked prepare gives back scratch. A saved graph keeps the same workspace
+record and tensor backing across retries. An attempt without a saved graph
+returns its staging immediately. Abandoning a saved graph releases its
+unsubmitted references. All slots can borrow the smallest fitting idle input
 block. Growing an input keeps smaller blocks available for other calls until
 allocation pressure requires space. A mixed call normally reserves its output
 first so idle inputs can be reclaimed for that allocation. If the slot
@@ -99,4 +107,4 @@ For diagnostics, the original run owns its window and associated collector
 resources. Before finalization, stop other producers sharing the pool. After
 finalization, flush diagnostics to observe artifact publication. See the
 [ScopeStats contract](../dfx/scope-stats.md#native-tmr-capturereplay-collection)
-and the [PMU contract](../dfx/pmu-profiling.md#native-a3-capturereplay).
+and the [PMU contract](../dfx/pmu-profiling.md#native-capture-and-replay).

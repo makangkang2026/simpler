@@ -19,6 +19,7 @@
 
 #include "common/chip_swimlane_extension.h"
 #include "common/calendar_phase_exchange.h"
+#include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
@@ -254,22 +255,15 @@ struct HostApiOps {
     void (*host_phase_pool_finish)(
         void *runner_ctx, uint32_t pipeline_slot, uint64_t submitted_tasks, uint64_t invocation_id
     );
-    // One host-side JSON section this run produced. `run_epoch` is the
+    // One host-side JSON section this run produced. `recording_key` is the
     // publication's identity: a retaining collector keeps one bucket per open
     // run and the section goes into this run's, because a predecessor publishes
     // after its successor has been admitted and no shared slot belongs to
     // either of them then.
     bool (*publish_chip_swimlane_extension)(
-        void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value,
+        void *runner_ctx, uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value,
         size_t json_size
     );
-    // This live call's device-published result payload, or nullptr when absent
-    // or unpublished for its own `run_epoch`. The platform retains a call's
-    // result across pipeline-slot reuse; another epoch's payload is not this
-    // call's result. The platform validates the common result header, while
-    // the payload layout belongs to the runtime. See common/device_run_result.h
-    // for what "absent" does and does not mean.
-    const void *(*get_run_result)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out);
     // Declare which caller device allocations this run produces. Taken from the orchestration
     // signature, which is the only place the direction of an argument is known, so a runtime that
     // gives a caller device tensor an output direction says so here. Holding an allocation is not
@@ -298,7 +292,7 @@ struct HostApiOps {
     // An unpublished host plan survives native prepare attempts on the same slot.
     // Optional: only automatic onboard admission can park a managed commit.
     std::shared_ptr<void> (*get_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot);
-    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, std::shared_ptr<void> plan);
+    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, std::shared_ptr<void> plan);
     // Replaces this slot's pending launch metadata with owned immutable values.
     // Ordinary caller buffers are copied. A platform-owned final-packet image
     // acquired above may instead transfer shared ownership and is then sealed.
@@ -499,8 +493,7 @@ public:
                                                    ops_->get_prepare_plan(runner_ctx_, pipeline_slot_);
     }
     void set_prepare_plan(std::shared_ptr<void> plan) const {
-        if (ops_->set_prepare_plan != nullptr)
-            ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
+        if (ops_->set_prepare_plan != nullptr) ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, std::move(plan));
     }
     std::shared_ptr<void> acquire_callable_host_state(
         int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
@@ -602,19 +595,17 @@ public:
     /**
      * Publish one host-side JSON section as this run's.
      *
-     * The run epoch travels with it, taken from this instance rather than from
-     * the runner: a runner serves every run and a retained predecessor
-     * publishes while its successor is already admitted, so only the caller's
-     * own identity says whose section this is.
+     * The recording key identifies the owner even when a successor has been
+     * admitted before this section is copied.
      */
     bool publish_chip_swimlane_extension(
-        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size, uint64_t recording_key
     ) const noexcept {
-        if (ops_->publish_chip_swimlane_extension == nullptr || !chip_swimlane_extension_section_is_valid(section) ||
-            json_value == nullptr)
+        if (recording_key == 0 || ops_->publish_chip_swimlane_extension == nullptr ||
+            !chip_swimlane_extension_section_is_valid(section) || json_value == nullptr)
             return false;
         try {
-            return ops_->publish_chip_swimlane_extension(runner_ctx_, run_epoch_, section, json_value, json_size);
+            return ops_->publish_chip_swimlane_extension(runner_ctx_, recording_key, section, json_value, json_size);
         } catch (...) {
             return false;
         }
@@ -631,12 +622,13 @@ public:
     void set_observed_run_status(int32_t code) noexcept { observed_run_status_ = code; }
     std::optional<int32_t> observed_run_status() const noexcept { return observed_run_status_; }
 
+    // Directly mapped results remain owned by the execution through its last host observation.
+    void bind_run_result(const DeviceRunResultRegion &region) noexcept { result_region_ = &region; }
+
     const void *run_result(size_t *bytes_out) const noexcept {
-        if (ops_->get_run_result == nullptr) {
-            if (bytes_out != nullptr) *bytes_out = 0;
-            return nullptr;
-        }
-        return ops_->get_run_result(runner_ctx_, pipeline_slot_, run_epoch_, bytes_out);
+        const bool published = result_region_ != nullptr && device_run_result_published(*result_region_, run_epoch_);
+        if (bytes_out != nullptr) *bytes_out = published ? result_region_->payload_bytes : 0;
+        return published ? result_region_->payload : nullptr;
     }
 
     /**
@@ -674,6 +666,7 @@ public:
 
 private:
     std::optional<int32_t> observed_run_status_;
+    const DeviceRunResultRegion *result_region_{nullptr};
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never
      * zero. The lane ends its declarations and device borrows after physical

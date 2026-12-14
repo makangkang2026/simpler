@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     _CallerContexts,
@@ -40,6 +41,10 @@ def _check_swimlane(folder, level):
         assert any(data["scheduler_records"]), (level, data["scheduler_records"])
     else:
         assert "scheduler_records" not in data
+    end = data["metadata"]["collection"]["execution_end"]
+    assert (end["status"], end["dropped_records"]) == (0, 0), end
+    assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in data["aicore_tasks"])
+    return end["sequence"]
 
 
 def _check_pmu(folder, level):
@@ -54,7 +59,10 @@ def _check_pmu(folder, level):
         expected = int(os.environ.get("SIMPLER_PMU_EVENT_TYPE", str(level)))
         assert {int(row["event_type"]) for row in rows} == {expected}
         assert all(int(row["pmu_total_cycles"]) > 0 for row in rows), (level, rows)
-        assert reader.fieldnames and "run_epoch" in reader.fieldnames
+        [recording_key] = {int(row["recording_key"]) for row in rows}
+        assert recording_key > 0
+        [sequence] = {int(row["execution_sequence"]) for row in rows}
+        return sequence
 
 
 def _check_args_dump(folder, level):
@@ -67,13 +75,14 @@ def _check_args_dump(folder, level):
     assert data["dump_args_level"] == level
     assert data["total_args"] > 0
     assert data["dropped_records"] == 0
-    epochs = {record["run_epoch"] for record in data["args"]}
-    assert len(epochs) == 1 and next(iter(epochs)) != 0, epochs
+    assert data["total_args"] == len(data["args"])
+    assert data["execution_status"] == 0
+    assert all("run_epoch" not in record for record in data["args"])
     if level == 2:
         assert data["bin_file"] is None
     else:
         assert (artifact.parent / data["bin_file"]).stat().st_size > 0
-    return next(iter(epochs))
+    return data["execution_sequence"]
 
 
 def _check_scope_stats(folder, enabled, *, producer_expected=True):
@@ -85,13 +94,23 @@ def _check_scope_stats(folder, enabled, *, producer_expected=True):
     assert metadata["fatal"] is False, metadata
     assert metadata["dropped"] == 0, metadata
     assert metadata["total"] == len(records), (metadata, records)
-    if not producer_expected:
+    assert metadata["execution_status"] == metadata["execution_dropped_records"] == 0, metadata
+    if producer_expected:
+        assert len(records) >= 4, records
+        assert all("run_epoch" not in record for record in records), records
+    else:
         assert not records, records
-        return
-    assert len(records) >= 4, records
-    epochs = {record["run_epoch"] for record in records}
-    assert len(epochs) == 1 and 0 not in epochs, epochs
-    return next(iter(epochs))
+    return metadata["execution_sequence"]
+
+
+def _diagnostic_directory(folder, diagnostic, level):
+    if not level:
+        assert not execution_directories(folder)
+        return folder
+    if diagnostic == "args_dump" and level == 1:
+        assert not any(folder.rglob("args_dump.json"))
+        return folder
+    return single_execution_directory(folder)
 
 
 def _run(arch, runtime, device, borrowed, root, diagnostic):
@@ -145,7 +164,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             "scope_stats": (True, False, True, True),
         }
         levels = selections[diagnostic]
-        diagnostic_epochs = set()
+        previous_sequence = 0
         for invocation, level in enumerate(levels):
             folder = root / str(invocation)
             folder.mkdir()
@@ -163,18 +182,19 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             worker.copy_from(result, buffers[2])
             expected = 47.0 if runtime == "tensormap_and_ringbuffer" else 42.0
             assert all(value == expected for value in result), (level, result[:8])
+            folder = _diagnostic_directory(folder, diagnostic, level)
             checker = {
                 "pmu": _check_pmu,
                 "swimlane": _check_swimlane,
                 "args_dump": _check_args_dump,
             }
             if diagnostic == "scope_stats":
-                epoch = _check_scope_stats(folder, level, producer_expected=runtime == "tensormap_and_ringbuffer")
+                sequence = _check_scope_stats(folder, level, producer_expected=runtime == "tensormap_and_ringbuffer")
             else:
-                epoch = checker[diagnostic](folder, level)
-            if epoch is not None:
-                assert epoch not in diagnostic_epochs, (invocation, epoch, diagnostic_epochs)
-                diagnostic_epochs.add(epoch)
+                sequence = checker[diagnostic](folder, level)
+            if sequence is not None:
+                assert sequence > previous_sequence, (invocation, sequence, previous_sequence)
+                previous_sequence = sequence
     finally:
         # The caller stream may still hold a wait after the kernel boundaries.
         if stream.value:

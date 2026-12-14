@@ -232,9 +232,8 @@ plus the segment's own attributes — the six kernel counters on all of them, th
 `tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
 `graphs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
-`(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
-the enclosing `chip.run.bind` allocated, and two ranks writing one stream cannot
-be confused for each other. Sum the control-plane segments **within each bind**
+`(pid, inv)`**. The Host logger assigns `inv` to the enclosing `chip.run`
+invocation. The process ID keeps ranks that write to one stream distinct. Sum the control-plane segments **within each bind**
 and take the minimum of those sums. Never sum minima taken across binds; that
 total belongs to no bind and can point the wrong way (see below).
 
@@ -476,10 +475,18 @@ Subtract the records' sum from the segment to see them.
 On A5 and A2A3, `heap_raw=` is the orchestration bump usage, `heap_planned=`
 is the span used after pure-DAG lifetime reuse (zero added task dependencies),
 and `heap_plan_us=` is the standalone planner duration measured outside the
-`host_orch` interval (also emitted on `host-orch: heap_plan` with `estimated_host_bytes=` and the fallback status).
-The memory estimate covers the ancestry matrix, additional ancestry rows, buffer
-records and lifetimes. It includes estimated work refused before allocation.
-Auxiliary containers and total process memory are outside this estimate.
+`host_orch` interval. On the `host-orch: heap_plan` timing line, `reused=`
+counts buffers sharing storage within the run. `placement_cache_hit=1` means
+the planner reapplied offsets from a previous bind to the current task image.
+If allocating the cache key or saving a new placement fails, the planner
+uses the current bind's computed offsets and leaves the previous entry intact.
+`fallback=1` means the planner kept the raw layout.
+
+`estimated_host_bytes=` covers the ancestry matrix, additional ancestry rows,
+buffer records and lifetimes. It includes estimated work refused before
+allocation. A cache hit reports the estimate from the original placement,
+even though it skips building the ancestry matrix. Auxiliary containers,
+the retained cache and total process memory are outside this estimate.
 The configured heap capacity governs the reserved device region.
 WSE reports bump usage as `heap_used=`.
 

@@ -34,7 +34,6 @@
 #include <string>
 #include <unordered_map>
 
-#include "host/run_progress_slots.h"
 #include "host/scheduler_notification_cache.h"
 
 #include "callable.h"
@@ -77,10 +76,6 @@
  * - Runtime execution workflow
  */
 class DeviceRunner : public DeviceRunnerBase {
-    // #2267's retention probe. There is no stream pair here to retire — every
-    // run submits on the persistent bootstrap streams — so what the probe needs
-    // instead is the single-run poll slot, which a successor's launch takes
-    // over and no path restores.
     friend class RunRetentionProbePeer;
 
 public:
@@ -122,12 +117,9 @@ public:
     /**
      * Whether a run may be ordered behind another on this runner right now.
      *
-     * There is no stream ownership to wait for: every run submits on the two
-     * persistent bootstrap streams, which this runner holds for its lifetime.
-     * What does disqualify the runner is poison — a context that may not accept
-     * a new submission must not have ordering edges built into it either, and
-     * the boundary events such an edge would name are exactly the resources a
-     * poisoned runner has quarantined rather than proved retired.
+     * A joined launch waits on the predecessor's boundary event on its own
+     * AICPU stream, which may be a different caller stream. A poisoned runner
+     * quarantines its boundary events and cannot accept a new dependency.
      */
     bool ready_to_join_launch() const override { return can_accept_run(); }
 
@@ -145,14 +137,14 @@ public:
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
-    bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
-    uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
+    bool dep_gen_can_admit_joined_run(uint64_t recording_key) const override;
+    uint64_t dep_gen_run_terminal_bank(uint64_t recording_key) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
     bool dep_gen_retained_runs_outstanding() const override;
-    void withdraw_dep_gen_run(uint64_t run_epoch) noexcept override;
+    void withdraw_dep_gen_run(uint64_t recording_key) noexcept override;
     bool dep_gen_flush_retained(int timeout_ms, std::string *error) override;
     void dep_gen_finish_retained() override;
 
@@ -206,7 +198,8 @@ public:
 private:
     int run_stream_abort_error(const PreparedExecution &prepared) const;
     using FaultClock = std::chrono::steady_clock;
-    bool arm_calendar_fault(PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
+    CalendarFaultRecovery::Watch
+    arm_calendar_fault(const PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
     bool retire_calendar_fault(PreparedExecution &prepared, bool blocking);
     bool calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error = false);
     CalendarFaultRecovery::Outcome recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure);
@@ -224,12 +217,14 @@ private:
     }
     int start_l0_capture(PreparedExecution &prepared);
     bool l0_can_admit_joined_run() const override { return l0_runs_.can_admit(); }
-    bool withdraw_l0_run(uint64_t epoch) noexcept override;
+    bool withdraw_l0_run(uint64_t recording_key) noexcept override;
     bool flush_l0_runs(int timeout_ms, std::string *error) override { return l0_runs_.flush(timeout_ms, error); }
     int launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config);
-    int launch_l0_config(PreparedExecution &prepared, LaunchProgressSink &sink, bool &handoff_on_exec);
+    int warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink);
     int stop_l0_session(void *ack);
-    int close_l0_run(PreparedExecution &prepared, bool device_execution_complete) noexcept;
+    int close_l0_run(
+        PreparedExecution &prepared, bool device_execution_complete, const DfxExecutionEndRecord *end
+    ) noexcept;
     int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
 
     int finalize_impl() override;
@@ -290,40 +285,19 @@ private:
     // Order kernel enqueue against abort on the owned AICore stream.
     std::mutex calendar_submit_mu_;
 
-    // Where each run-resource set is in its run, and which run that is. Per set
-    // rather than per runner: with two runs launched a predecessor reaching
-    // `Drained` says nothing about a successor still executing. See
-    // `host/run_progress_slots.h` for the single-owner precondition the epoch
-    // check relies on.
-    RunProgressSlots run_progress_;
-
-protected:
-    /** The progress table holds one slot per run-resource set. */
-    ArchRunResourceStaging build_arch_run_resources(size_t granted) override {
-        ArchRunResourceStaging staged;
-        staged.run_progress = RunProgressSlots::build(granted);
-        return staged;
-    }
-    void commit_arch_run_resources(ArchRunResourceStaging &&staged) noexcept override {
-        run_progress_.commit(std::move(staged.run_progress));
-    }
-
-private:
     // Queue this run's own AICore boundary into the AICPU stream, ahead of the
     // AICPU boundary record that then covers the whole operator. The reservation
     // is taken by the caller, so a refusal costs only joinability; this is the
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on the AICore stream it submits first, and record the event
-    // that proves the wait consumed. Its AICPU side needs no edge: that stream
-    // already holds the predecessor's kernel and boundary record ahead of this
-    // run's payload, and it is one FIFO.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Release execution-owned per-run resources. Idempotent so prepare rollback
-    // and drain share one path. `launched` publishes this set's terminal state,
+    // and drain share one path. `launched` publishes the execution's terminal state,
     // which only a run that reached the streams may claim. Discharges the queued
     // waits naming this run's boundaries first, and reads the poison only after
     // that, because the discharge is what may raise it. Collectors are not
@@ -457,7 +431,8 @@ private:
      * shared and publishes nothing.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Per-run collector teardown: stops mgmt + poll threads on every collector
