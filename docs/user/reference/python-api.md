@@ -25,11 +25,10 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ## `Worker`
 
 ```python
-Worker(level: int, **config)
+Worker(level: int, *, device_ips=None, deployment=None, disable_pgo=False, **config)
 ```
 
-`level` is the only declared parameter; everything else is a keyword collected
-into `**config` and validated later. The recognized keys:
+The recognized placement and configuration keys are:
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
@@ -37,22 +36,48 @@ into `**config` and validated later. The recognized keys:
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
-| `num_sub_workers` | L3+ | host-side Python callables to fork |
+| `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
+| `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
-| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal retained temporary storage and three pooled arenas; both owned and borrowed contexts manage these regions by default |
+| `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
+| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
 else raises. Remote-worker and remote-memory calls require `level >= 4`.
 
+### L4 Direct MPI deployment
+
+Each entry in `deployment["children"]` declares an L3. Set its `host` to an
+IPv4 address and supply a non-empty `device_ids` list. The child can also set
+`device_ips` to place individual L2s relative to that L3. The child index is
+the logical Worker ID used by registration and dispatch. Construct the L4,
+register its callables, and call `init()` from the application. The initializer
+joins the application process to the MPI job and makes its declared children
+ready. Subsequent requests reuse that topology until the Worker closes.
+
+L4 Host Buffers created with `create_buffer()` can be passed to a declared
+L3 through `TaskArgs`. Use contiguous tensor views and tag each argument
+`INPUT`, `OUTPUT` or `INOUT` to specify the copy direction. Direct MPI stages
+the bytes when the task dispatches and returns output bytes before completion.
+The combined inline payload is limited to 1 MiB per task. Explicit remote
+Buffers remain available for resident data.
+
+Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
+support. Call the first MPI Worker's `init()` on the application main thread.
+The declared children use `a2a3` or `a2a3sim` with
+`tensormap_and_ringbuffer`. Use a reachable controller address for a
+multi-host job.
+
 ### Lifecycle
 
 | Method | Notes |
 | ------ | ----- |
-| `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
-| `add_worker(worker) -> int` | Attaches a child worker; returns its id |
+| `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
 | `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
@@ -66,8 +91,9 @@ It is not a reset detector or an allocation-ownership certificate. Simulator and
 SDMA options are rejected for borrowed initialization.
 
 Both onboard ownership policies install the same internal workspace accounting.
-`workspace_budget_bytes` optionally limits the retained temporary buffer and
-three pooled arenas, including retained generations. It excludes caller tensors,
+`workspace_budget_bytes` optionally limits HOST argument staging (the retained
+temporary buffer, and read-only input staging on A2/A3 HBG) and three pooled
+arenas, including retained generations. It excludes caller tensors,
 registered code, diagnostics, RTS argument blocks and provider memory; it is not
 a device-wide memory ceiling. An absent budget imposes no byte limit. A budget
 refusal whose native preparation rolls back completely releases this invocation's
@@ -214,7 +240,10 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
-Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
+Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
+A5 supports synchronous Host-source MTE and an optional URMA workspace in
+`host_build_graph` and `tensormap_and_ringbuffer`. Cross-rank Host-source URMA
+has been verified on a UB Host–Device link. A5 HCCS validation is pending.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
 slices with `domain.buffer_range(name)`. Both allocation methods accept a synchronous
 `initializer(domain)` for new Host domains. See [A5 Host-source domains](../../a5-host-comm-domain.md)
@@ -224,6 +253,13 @@ and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
 Borrowed handles reject `release()` and `with`. Cached Tensor use enrolls later runs automatically;
 release waits for accepted tasks, and unknown cleanup remains tracked and reported with `freed=False`.
+When all participating ranks defer a collective release (`CommTeardownDeferred` from
+`simpler.task_interface`, subclass of `RuntimeError`), views stay revoked and callers can retry
+`domain.release()` or `worker.close()` after active uses retire; inside `with domain.request():`,
+an error already raised by the request body takes precedence over an exit-time `CommTeardownDeferred`.
+Repeated `release()` is a no-op after successful reclamation or an accepted in-callback mark, and
+after a terminal cleanup failure it returns without re-running backend teardown (check `domain.freed`
+for physical reclamation; unconfirmed cleanup obligations stay tracked for `worker.close()`).
 For scalar-only ref/context tasks, the owner's callback must call `get_domain(name_or_ref)`;
 a child lookup does not enroll the owner's run.
 
@@ -246,6 +282,23 @@ orchestration submits. `ChipCallable` exposes `binary_size` and
 `scalar_count`. `scalar_count` counts the signature's `SCALAR` entries,
 including for callables loaded from cached bytes. The tensor count is
 `sig_count - scalar_count`.
+
+For a hardware kernel, pass the result of `simpler_setup.extract_text_section()`
+directly to `CoreCallable.build()`. The alignment is read from the object file
+and cannot be supplied or overridden through this API. Extraction fails if the
+section or its alignment cannot be read. For an extracted kernel,
+`CoreCallable.binary_align` reports the effective alignment, with a 16-byte
+minimum and a 1 MiB limit. A hardware registration rejects a child that lacks
+extracted alignment metadata before uploading it.
+
+Simulator shared libraries are passed as plain `bytes`. They do not use the
+hardware upload path, and `CoreCallable.binary_align` reports 0 when there is
+no extracted alignment.
+
+`ChipCallable.child_offset(i)` returns the offset of the child object from
+the start of the parent's storage area. The child's executable code starts
+after its own header. The storage-relative child offset is not the code
+address and need not be a multiple of 64.
 
 Public `Worker` calls use `TaskArgs` containing address-free `Tensor` views at
 every level. The L2 leaf resolves those views into the internal
@@ -462,7 +515,8 @@ Compilation and test scaffolding. Exported from the package root:
 | ---- | --- |
 | `KernelCompiler` | `compile_incore(source_path, core_type, pto_isa_root, extra_include_dirs)`, `compile_orchestration(runtime_name, source_path)`, `get_orchestration_include_dirs(runtime)` |
 | `ensure_pto_isa_root()` | Clones/updates the pinned pto-isa checkout and returns its path |
-| `extract_text_section(binary)` | Required on hardware platforms before wrapping a kernel `.o` |
+| `extract_text_section(binary)` | Extract hardware code as `ExtractedText` |
+| `ExtractedText` | The extractor's `bytes` result carrying read-only section alignment |
 | `scene_test(level, runtime)` / `SceneTestCase` | The decorator and base class for declarative examples and tests |
 | `TensorArg`, `Scalar`, `TaskArgsBuilder`, `CallableNamespace` | Scene-test arg construction; `TensorArg` is separate from the runtime `Tensor` type |
 | `make_chip_tensor_arg`, `torch_dtype_to_datatype` | torch interop |

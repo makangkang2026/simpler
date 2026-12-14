@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -86,6 +87,17 @@ TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
     transport.expect_hello_ready(true);
     transport.request_task_cancel({remote_l3::FrameType::CANCEL_TASK, SESSION_ID, WORKER_ID, 11});
     EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+}
+
+TEST(MpiDirectTransportHub, StagedL3HostArgsRequirePeerSupport) {
+    MpiDirectTransport old_peer(ready_hub(), WORKER_ID, 1.0, 1.0);
+    EXPECT_THROW(old_peer.expect_hello_ready(false, true), std::runtime_error);
+
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_L3_HOST_ARGS));
+    MpiDirectTransport peer(hub, WORKER_ID, 1.0, 1.0);
+    EXPECT_NO_THROW(peer.expect_hello_ready(false, true));
 }
 
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {
@@ -331,6 +343,47 @@ TEST(MpiDirectTransportHub, HealthFrameIsOutOfBand) {
     auto completion = make_frame(remote_l3::FrameType::COMPLETION, 10);
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     EXPECT_EQ(transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 10), completion);
+}
+
+TEST(MpiDirectTransport, SubWorkerControlTimesOutWhileTaskOccupiesCommandLane) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 1.0, true);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(WORKER_ID, SESSION_ID, "mpi-direct", std::move(transport), WorkerEndpointKind::MPI_SUB);
+
+    Ring ring;
+    ring.init(0);
+    const auto slot = ring.alloc();
+    endpoint.submit_progress(&ring, {slot.slot, 0, 1});
+    const auto outbound = hub->poll_outbound(0.0);
+    ASSERT_TRUE(outbound.has_value());
+    const auto sequence = remote_l3::decode_frame(outbound->frame).header.sequence;
+    hub->complete_outbound(outbound->ticket);
+
+    auto control = std::async(std::launch::async, [&] {
+        std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> digest{};
+        endpoint.control_generic(0, nullptr, 0, 0.01, digest.data());
+    });
+    if (control.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        endpoint.request_progress_stop();
+        FAIL() << "control must time out before the running task completes";
+    }
+    try {
+        control.get();
+        ADD_FAILURE() << "control unexpectedly succeeded";
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("timed out waiting for the command lane"), std::string::npos);
+    }
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+
+    hub->deliver(
+        MPI_RANK, MpiDirectTag::COMMAND_REPLY,
+        make_frame(remote_l3::FrameType::COMPLETION, sequence, remote_l3::encode_completion({sequence, 0, ""}))
+    );
+    WorkerEndpointProgress progress;
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+    ring.shutdown();
 }
 
 TEST(MpiDirectTransport, WorkerManagerStopSendsLifecycleShutdownAfterProgressStop) {

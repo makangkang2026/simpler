@@ -10,6 +10,7 @@
  */
 
 #include "worker_manager.h"
+#include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -34,7 +35,9 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
+#include "platform_comm/comm.h"
 #include "ring.h"
+#include "worker/chip_worker.h"
 
 namespace {
 
@@ -72,6 +75,8 @@ const char *endpoint_kind_name(WorkerEndpointKind kind) {
         return "remote_l3";
     case WorkerEndpointKind::REMOTE_L2:
         return "remote_l2";
+    case WorkerEndpointKind::MPI_SUB:
+        return "mpi_sub";
     }
     return "unknown";
 }
@@ -1662,6 +1667,11 @@ void WorkerManager::add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endp
     next_level_endpoint_entries_.push_back(std::move(endpoint));
 }
 
+void WorkerManager::add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint) {
+    if (!endpoint) throw std::invalid_argument("WorkerManager::add_sub_endpoint: null endpoint");
+    sub_endpoint_entries_.push_back(std::move(endpoint));
+}
+
 void WorkerManager::add_sub(void *mailbox, size_t mailbox_bytes, int child_pid) {
     // A SUB endpoint takes the default grant, and its region carries the same
     // entry table at the same offsets, so it is held to the same extent.
@@ -1725,16 +1735,20 @@ void WorkerManager::start(
         }
     };
     make_next_level_threads();
-    for (auto &endpoint : next_level_endpoint_entries_) {
-        auto wt = std::make_unique<WorkerThread>();
-        wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
-        wt->set_on_ended(on_ended);
-        wt->set_observation_demand(observation_demand);
-        wt->set_activation_permission(activation_permission);
-        next_level_threads_.push_back(std::move(wt));
-    }
-    next_level_endpoint_entries_.clear();
+    auto start_remote = [&](auto &entries, auto &threads) {
+        for (auto &endpoint : entries) {
+            auto wt = std::make_unique<WorkerThread>();
+            wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
+            wt->set_on_ended(on_ended);
+            wt->set_observation_demand(observation_demand);
+            wt->set_activation_permission(activation_permission);
+            threads.push_back(std::move(wt));
+        }
+        entries.clear();
+    };
+    start_remote(next_level_endpoint_entries_, next_level_threads_);
     make_sub_threads(sub_entries_, sub_threads_);
+    start_remote(sub_endpoint_entries_, sub_threads_);
 }
 
 void WorkerManager::stop_workers() {
@@ -1848,15 +1862,6 @@ static void write_control_digest(char *mbox, const uint8_t *digest) {
     std::memcpy(mbox + MAILBOX_OFF_CONTROL_CALLABLE_HASH, digest, CALLABLE_HASH_DIGEST_SIZE);
 }
 
-// Issue a control sub-command and block until the child publishes
-// CONTROL_DONE. Caller must hold `mailbox_mu_`. Registry controls may remain
-// in CONTROL_REQUEST while the child owns an active native run or a live frame
-// references the callable digest. The default infinite timeout waits for that
-// deferral subject to child-liveness checks; an explicit timeout includes the
-// deferred interval, and expiry poisons the endpoint. On a non-zero error code
-// from the child, throws and leaves the mailbox in IDLE before unwinding (so
-// the next claim starts from a clean state). The `op_name` is used only for the
-// exception message.
 void LocalMailboxEndpoint::require_control_admission(bool retiring) const {
     if (mailbox_control_timed_out_.load(std::memory_order_acquire) &&
         (!retiring || read_mailbox_state() != MailboxState::IDLE || pending_payload_)) {
@@ -1864,6 +1869,14 @@ void LocalMailboxEndpoint::require_control_admission(bool retiring) const {
     }
 }
 
+// Issue a control sub-command and block until the child publishes
+// CONTROL_DONE. Caller must hold `mailbox_mu_`. Registry controls may remain
+// in CONTROL_REQUEST while the child owns an active native run or a live frame
+// references the callable digest. The default infinite timeout waits for that
+// deferral subject to child-liveness checks; an explicit timeout includes the
+// deferred interval, and expiry poisons the endpoint. A live child's reply
+// returns the mailbox to IDLE, including on a command error. An observed
+// child exit closes the endpoint.
 void LocalMailboxEndpoint::run_control_command(const char *op_name, double timeout_s, bool retiring) {
     require_control_admission(retiring);
     int32_t zero_err = 0;
@@ -1880,6 +1893,7 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
             std::chrono::steady_clock::now() +
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout_s));
     }
+    MailboxState consumed_state = MailboxState::IDLE;
     auto next_liveness_check = std::chrono::steady_clock::now() + kChildLivenessPollPeriod;
     while (read_mailbox_state() != MailboxState::CONTROL_DONE) {
         auto now = std::chrono::steady_clock::now();
@@ -1895,14 +1909,21 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
             next_liveness_check = now + kChildLivenessPollPeriod;
             std::string death = check_child_death();
             if (!death.empty()) {
-                // The mailbox is poisoned rather than reset to IDLE: with the
-                // child gone no later command can complete, so admitting one
-                // would restore the hang this check exists to break.
+                const bool replied = read_mailbox_state() == MailboxState::CONTROL_DONE;
                 mailbox_control_timed_out_.store(true, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> progress_lk(progress_mu_);
                     poison_progress(death);
                 }
+                // A completed domain release settles reclamation even after its owner exits.
+                // Other replies can grant resources that still need the child to service them.
+                uint64_t sub_cmd;
+                std::memcpy(&sub_cmd, mbox() + MAILBOX_OFF_CALLABLE, sizeof(sub_cmd));
+                if (replied && sub_cmd == CTRL_RELEASE_DOMAIN) {
+                    consumed_state = MailboxState::SHUTDOWN;
+                    break;
+                }
+                write_mailbox_state(MailboxState::SHUTDOWN);
                 throw std::runtime_error(std::string(op_name) + ": " + death);
             }
         }
@@ -1911,10 +1932,16 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
     std::memcpy(&err, mbox() + MAILBOX_OFF_ERROR, sizeof(int32_t));
     if (err != 0) {
         std::string msg = read_error_msg(mbox());
-        write_mailbox_state(MailboxState::IDLE);
+        write_mailbox_state(consumed_state);
+        if (err == COMM_RECLAMATION_MARKER_CLEANUP_FAILED) {
+            throw CommMarkerCleanupError(std::string(op_name) + " failed on child: " + msg);
+        }
+        if (err == MAILBOX_ERROR_DEFERRED && consumed_state == MailboxState::IDLE) {
+            throw CommTeardownDeferred(std::string(op_name) + " deferred on child: " + msg);
+        }
         throw std::runtime_error(std::string(op_name) + " failed on child: " + msg);
     }
-    write_mailbox_state(MailboxState::IDLE);
+    write_mailbox_state(consumed_state);
 }
 
 uint64_t LocalMailboxEndpoint::control_malloc(size_t size) {

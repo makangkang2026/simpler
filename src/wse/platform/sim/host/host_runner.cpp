@@ -759,7 +759,7 @@ bool WseHostRunner::has_callable(int32_t callable_id) const { return callables_.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    const uint64_t *ring_dep_pool, const std::vector<wse::GlobalMemoryWindow> &global_windows
+    const uint64_t *ring_dep_pool, const std::vector<wse::GlobalMemoryWindow> &global_windows, uint32_t device_id
 );
 
 int WseHostRunner::bind_callable_to_runtime(
@@ -797,7 +797,7 @@ int WseHostRunner::bind_callable_to_runtime(
     return bind_callable_to_runtime_impl(
         &runtime, api, reinterpret_cast<const ChipStorageTaskArgs *>(orch_args), state.host_orch_func_ptr,
         state.signature.empty() ? nullptr : state.signature.data(), static_cast<int>(state.signature.size()),
-        ring_task_window, ring_heap, ring_dep_pool, global_memory_windows()
+        ring_task_window, ring_heap, ring_dep_pool, global_memory_windows(), device_id_
     );
 }
 
@@ -1338,7 +1338,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             dlclose(h);
         delete[] scratch;
     });
-    std::memcpy(scratch, callable, layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch);
 
     // Resolve each child's native PE entry before publishing the callable.
     for (int32_t i = 0; i < callable->child_count(); ++i) {

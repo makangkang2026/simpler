@@ -405,9 +405,15 @@ class Orchestrator:
             if needs_prov:
                 worker._child_prov_check_dispatch_locked(c_args, cpp_worker_id, api="submit_next_level")
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
-            if remote_chip:
+            if remote_chip or (
+                target_namespace == "REMOTE_TASK_DISPATCHER"
+                and worker is not None
+                and worker._mpi_l3_stages_host(cpp_worker_id)
+            ):
                 assert worker is not None and remote_sidecar is not None
                 c_args = worker._bind_mpi_host_buffers(c_args)
+            if remote_chip:
+                assert worker is not None and remote_sidecar is not None
                 chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                 remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
             final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
@@ -563,11 +569,15 @@ class Orchestrator:
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
                     )
             if worker is not None and remote_sidecars is not None:
+                for index, worker_id in enumerate(worker_ids):
+                    if remote_chips[index] or (
+                        target_namespace == "REMOTE_TASK_DISPATCHER" and worker._mpi_l3_stages_host(worker_id)
+                    ):
+                        c_args_list[index] = worker._bind_mpi_host_buffers(c_args_list[index])
                 if any(remote_chips):
                     chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                     for index, remote_chip in enumerate(remote_chips):
                         if remote_chip:
-                            c_args_list[index] = worker._bind_mpi_host_buffers(c_args_list[index])
                             remote_sidecars[index] = _with_mpi_host_directions(
                                 c_args_list[index], remote_sidecars[index], chip
                             )
@@ -597,7 +607,7 @@ class Orchestrator:
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:
-            args = self._worker._bind_exec_subworker_buffers(args)
+            args = self._worker._bind_mpi_subworker_buffers(args)
             self._worker._record_touched_identities(args)
         _admit_task_submission(self._worker)
         self._o.submit_sub(digest, kind, target_namespace, args)
@@ -615,7 +625,7 @@ class Orchestrator:
             _reject_remote_sidecar_args(args, kind="orch.submit_sub_group")
             _reject_device_args(args, kind="orch.submit_sub_group")
         if self._worker is not None:
-            args_list = [self._worker._bind_exec_subworker_buffers(args) for args in args_list]
+            args_list = [self._worker._bind_mpi_subworker_buffers(args) for args in args_list]
         # Second pass, as in submit_next_level_group: a member rejected above means no member is
         # dispatched, and identities recorded for a group that never went out would refuse a
         # release of buffers no task ever received.

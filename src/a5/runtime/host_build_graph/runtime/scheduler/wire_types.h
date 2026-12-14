@@ -17,8 +17,7 @@
  * host/region_plan.h; this header is compiled by the AICore
  * target too, so it includes nothing host-only.
  *
- * Every offset here is from the region base, never a pointer, so the whole
- * region survives one memcpy to the device.
+ * Offsets are relative to the execution or profiling region that owns them.
  */
 
 #pragma once
@@ -64,6 +63,7 @@ struct alignas(128) PercounterCounter {
     uint32_t calendar_defer_bit;
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
+    uint64_t argument_replica_base;
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
     uint64_t calendar_barrier_defer_pending;
@@ -82,7 +82,6 @@ struct alignas(128) PercounterAsyncCompletion {
     uint64_t pending_mask;
     uint64_t completion_add_cmd;
     uint64_t calendar_sample;
-    uint64_t calendar_shell_add_cmd;
     uint32_t urma_sender_plus_one;  // Source AIV; any lane may observe this record.
     alignas(64) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
 };
@@ -101,57 +100,39 @@ struct alignas(64) PercounterGraphTemplate {
     uint64_t task_count;
 };
 
-// Each invocation owns its publication cache line.
+// Each invocation owns its preparation record.
 struct alignas(64) PercounterGraphInvocation {
     uint64_t template_offset;
-    // The body sinks contribute to this top-level task's counter.
+    // Host task that owns the invocation storage and boundary arguments.
     uint64_t shell_task_id;
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
-    uint64_t calendar_ready;
-    uint64_t materialize_start_cycles;
-    uint64_t ready_timing_offset;
-    uint64_t materialize_end_cycles;
-    uint64_t materializer_thread_id;
 };
 static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphInvocation> && std::is_standard_layout_v<PercounterGraphInvocation>
 );
 
-/**
- * The AICPU threads' shared state while they materialize the invocations.
- *
- * Only AICPU threads touch it, and their caches are coherent with each other, so
- * its fields take plain atomics. The invocation records are in priority order,
- * so drawing `next` hands out the most urgent body first.
- */
-struct alignas(64) PercounterGraphPrepare {
-    uint64_t next;  // invocations claimed
-    uint8_t reserved0[56];
-    alignas(64) uint64_t prepared;  // invocations whose every body task is published
-    uint64_t first_publish_cycles;  // when the first body tasks were published; 0 = not yet
-    uint64_t prepared_cycles;       // when the last invocation was finished
-    uint64_t error;                 // first failure, a SchedulerGraphResult
-    uint64_t error_invocation;
-    uint8_t reserved1[24];
+struct alignas(64) PercounterGraphProfile {
+    uint64_t shell_task_id;
+    uint64_t body_base;
+    uint64_t materialize_start_cycles;
+    uint64_t materialize_end_cycles;
+    uint64_t materializer_thread_id;
 };
-static_assert(sizeof(PercounterGraphPrepare) == 128, "the prepare record is two cache lines");
+static_assert(sizeof(PercounterGraphProfile) == 64);
+
+// The cursors distribute invocation setup and disjoint body-task chunks.
+struct alignas(64) PercounterGraphPrepare {
+    uint64_t next_invocation;
+    uint64_t next_task;
+    alignas(64) uint64_t error;
+    uint64_t error_invocation;
+};
+static_assert(sizeof(PercounterGraphPrepare) == 128);
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphPrepare> && std::is_standard_layout_v<PercounterGraphPrepare>
 );
-
-/**
- * Body tasks one AICPU draw materializes before it publishes them. Smaller
- * gets the first body task to a lane sooner; larger flushes and publishes less
- * often.
- */
-inline constexpr int32_t PERCOUNTER_GRAPH_SLICE_TASKS = 16;
-
-struct PercounterGraphReadyTiming {
-    uint64_t cycles;
-    uint64_t watermark;
-};
 
 struct alignas(64) PercounterAicpuTiming {
     uint64_t ready_publish_start_cycles;
@@ -161,6 +142,10 @@ struct alignas(64) PercounterAicpuTiming {
     uint64_t observe_end_cycles;
     uint64_t shutdown_start_cycles;
     uint64_t shutdown_end_cycles;
+    uint64_t graph_prepare_start_cycles;
+    uint64_t graph_prepare_end_cycles;
+    uint64_t graph_tasks_prepared;
+    uint64_t calendar_bytes_written;
 };
 
 // Calendar plan and DFX key: [block count:16, block index:16, task ID:32].
@@ -223,11 +208,19 @@ struct alignas(128) PercounterControl {
     uint64_t async_completion_capacity;
     uint64_t scheduler_timeout_cycles;
     uint64_t profiling_level;
+    uint64_t profiling_address;
+    uint64_t profiling_bytes;
     uint64_t profile_buffers_offset;
+    uint64_t graph_profiles_offset;
     uint64_t lane_error_claim;
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
     UrmaRunBindings urma;
+
+    // The host arms a cold PGO sample; the platform's final callback commits its epoch.
+    // This cache line occupies padding before the shared AICore counters.
+    alignas(64) uint64_t calendar_sample_epoch;
+    uint64_t calendar_sample_completed_epoch;
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
@@ -237,6 +230,8 @@ struct alignas(128) PercounterControl {
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
+    alignas(128) UrmaDrainReport urma_drain;
+    alignas(128) uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,
@@ -247,6 +242,9 @@ static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
+static_assert(offsetof(PercounterControl, urma_drain) % 128 == 0);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, lane_error) / 128);
+static_assert(offsetof(PercounterControl, urma_drain) / 128 != offsetof(PercounterControl, async_registered) / 128);
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
 }  // namespace simpler::percounter

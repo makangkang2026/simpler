@@ -85,6 +85,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools._core_swimlane_convert import read_capture_metadata
 from simpler_setup.tools.strace_timing import parse_spans
 
 #: The payload that keeps a run on the device long enough for its successor to be offered beside
@@ -1123,6 +1124,58 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         worker.flush_diagnostics()
         for owner in self._checked_owners():
             assert not _find_artifacts(root, owner), f"a run with no diagnostics enabled published a {owner} artifact"
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", collect_across_runs=True)
+class TestCoreSwimlaneExecHandoff(TestDfxJoinedLaunchAttribution):
+    """Exercise the real Host launch packet and AICPU entry on one retained Worker."""
+
+    CASES = [
+        {
+            "name": "two_core_swimlane_runs",
+            "platforms": ["a5"],
+            "manual": True,
+            "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
+        },
+    ]
+
+    def test_run(self, st_platform, st_worker, tmp_path):
+        epochs = []
+        for index, value in enumerate(_PAIR_INPUT_VALUES):
+            buffers = [st_worker.create_buffer(SIZE * DTYPE.itemsize) for _ in range(3)]
+            a, b, result = [torch.frombuffer(buf.shm.buf, dtype=DTYPE, count=SIZE) for buf in buffers]
+            a.fill_(value)
+            b.fill_(value + 1)
+            result.zero_()
+            prefix = tmp_path / f"run{index}"
+            config = self._build_config(
+                {}, enable_core_swimlane=True, core_swimlane_ring_size_mib=16, output_prefix=str(prefix)
+            )
+            self._submit(st_worker, buffers, config, 0).wait()
+            torch.testing.assert_close(result, _golden(a, b), rtol=0, atol=0)
+            st_worker.flush_diagnostics()
+            (path,) = prefix.rglob("core_swimlane/raw/run_*/core_swimlane.bin")
+            capture = read_capture_metadata(path)
+            assert capture["capture_mode"] == "continuous" and capture["capture_complete"]
+            epochs.append(capture["run_epoch"])
+            saw_vector_work = False
+            offset = 0
+            with path.open("rb") as raw:
+                for core in capture["cores"]:
+                    size = core["raw_bytes"]
+                    if "initial_wptr" in core:
+                        assert core["run_retired"] == 1 and core["producer_stopped"] == 0
+                        assert size > 0
+                        if not saw_vector_work:
+                            raw.seek(offset)
+                            # STATE record (tag F) with the vector unit busy.
+                            saw_vector_work = any(
+                                word >> 28 == 0xF and word & (1 << 17)
+                                for (word,) in struct.iter_unpack("<I", raw.read(size))
+                            )
+                    offset += size
+            assert saw_vector_work, f"run {capture['run_epoch']} has no vector activity in its own GM"
+        assert epochs[0] < epochs[1]
 
 
 if __name__ == "__main__":

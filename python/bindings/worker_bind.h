@@ -739,14 +739,16 @@ inline void bind_worker(nb::module_ &m) {
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
                const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-               int32_t remote_worker_level) {
+               int32_t remote_worker_level, bool stage_l3_host_buffers) {
                 nb::gil_scoped_release release;
                 self.add_remote_l3_mpi(
-                    worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s, remote_worker_level
+                    worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s,
+                    remote_worker_level, stage_l3_host_buffers
                 );
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
             nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
+            nb::arg("stage_l3_host_buffers") = false,
             "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
@@ -1204,6 +1206,7 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("MAILBOX_FRAME_SIZE") = static_cast<int>(MAILBOX_FRAME_SIZE);
     m.attr("MAILBOX_OFF_ERROR_MSG") = static_cast<int>(MAILBOX_OFF_ERROR_MSG);
     m.attr("MAILBOX_ERROR_MSG_SIZE") = static_cast<int>(MAILBOX_ERROR_MSG_SIZE);
+    m.attr("MAILBOX_ERROR_DEFERRED") = static_cast<int>(MAILBOX_ERROR_DEFERRED);
     // The MailboxState values as the C++ side defines them, keyed by
     // enumerator name. They are a cross-process wire contract: the word at
     // MAILBOX_OFF_STATE is written by a parent and read by its forked child,

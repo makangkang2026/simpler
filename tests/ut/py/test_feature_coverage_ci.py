@@ -134,6 +134,57 @@ def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, 
     assert {case["feature"]["product"] for case in content["cases"]} == {expected_product}
 
 
+def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_skips(tmp_path):
+    scene_dir = ROOT / "tests/st/a5/host_build_graph"
+    inventory = tmp_path / "inventory.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *sorted(scene_dir.glob("urma_*")),
+            "--collect-only",
+            "--platform=a5",
+            "--runtime=host_build_graph",
+            "--level=3",
+            "--manual=include",
+            "--environment-receipts",
+            "--verify-feature-coverage",
+            "-p",
+            "simpler_setup.tools.collection_inventory",
+            "--collection-inventory",
+            str(inventory),
+        ],
+        cwd=ROOT,
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("PYTEST_XDIST_")},
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "python"))),
+        },
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    content = json.loads(inventory.read_text())
+    assert not content["classification_errors"] and not content["collection_errors"] and not content["duplicates"]
+    cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
+    host_gather = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py::TestHbgHostGather::test_run"
+    pcie_reason = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
+    pcie_exceptions = {
+        f"{host_gather}[{blocks}-{mode}]": pcie_reason
+        for blocks in ("single_aiv", "multi_aiv")
+        for mode in ("serial", "staged")
+    }
+    assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == pcie_exceptions
+    retained = "tests/st/a5/host_build_graph/urma_queues/test_urma_subdomains.py::test_retained_domains"
+    assert {f"{retained}[subset]", f"{retained}[reordered]"} <= cases.keys()
+    assert content["policy"]["required_groups"] == ["program/host_build_graph"]
+    assert set(content["policy"]["required_nodeids"]) == cases.keys() - pcie_exceptions.keys()
+
+
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown", "call_and_teardown"])
 def test_failed_framework_cases_have_feature_counts(tmp_path, phase):
     fixture = """
@@ -339,6 +390,56 @@ def test_report_requires_both_a2a3_sdma_receipts(execution, tmp_path):
     assert "### sdma\n" in rendered and "### sdma_fault\n" in rendered
 
 
+@pytest.mark.parametrize("manual", ["exclude", "include"])
+def test_a2a3_report_verifies_network1_excluded_sdma_receipts(execution, tmp_path, manual):
+    source = (
+        SOURCE
+        + """
+@pytest.mark.sdma
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_sdma():
+    pass
+
+@pytest.mark.sdma_fault
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_sdma_fault():
+    pass
+
+@pytest.mark.sdma
+class TestNetwork1:
+    _st_level = 4
+    _st_runtime = "tensormap_and_ringbuffer"
+    CASES = [{"name": "network1", "platforms": ["a2a3"]}]
+    def test_run(self):
+        raise AssertionError("Network1 must not run in single-host partitions")
+"""
+    )
+    for partition, selection, exclusion in (
+        ("main", "not sdma and not sdma_fault", ["--exclude-level", "4"]),
+        ("sdma", "sdma and not sdma_fault", ["--exclude-level", "4"]),
+        ("sdma_fault", "sdma_fault", []),
+    ):
+        result, _, _ = execution(
+            source,
+            "--verify-feature-coverage",
+            *exclusion,
+            "--manual",
+            manual if partition == "main" else "exclude",
+            "-m",
+            selection,
+            "--coverage-partition",
+            partition,
+            "--junitxml",
+            str(tmp_path / f"{partition}.xml"),
+            require_capture=partition == "main",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert report(tmp_path, "default", "a2a3", manual) == 0
+    document = json.loads((tmp_path / "coverage-summary.json").read_text())
+    assert set(document["partitions"]) == {"main", "sdma", "sdma_fault"}
+    assert all(partition["verification_status"] == "verified" for partition in document["partitions"].values())
+
+
 def test_manual_only_report_does_not_require_sdma(execution, tmp_path):
     source = SOURCE.replace("def test_program_hbg():", "@pytest.mark.manual\ndef test_program_hbg():")
     result, plan, _ = execution(
@@ -439,6 +540,35 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     assert args[args.index("--junitxml") + 1] == f"outputs/default-ci/{filename}.xml"
     assert "--environment-receipts" in args and "--verify-feature-coverage" in args
     assert args[args.index("--coverage-partition") + 1] == coverage_partition
+    assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in workflow["jobs"]["run"]["env"]
+    assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in task_args
+    if filename == "main":
+        rdma_demo = "rdma_deferred_completion_demo" if platform == "a5" else "rdma_async_completion_demo"
+        rdma_ignore = f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"
+        assert rdma_ignore in args
+        compile_step = next(
+            s for s in workflow["jobs"]["run"]["steps"] if s["name"] == f"Compile scene-test kernels ({platform})"
+        )
+        compiled = subprocess.run(
+            [
+                "bash",
+                "-e",
+                "-o",
+                "pipefail",
+                "-c",
+                compile_step["run"].replace("source /usr/local/Ascend/cann/set_env.sh", ":"),
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "MANUAL_MODE": manual, "COMMAND_LOG": str(log)},
+        )
+        assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+        compile_args = json.loads(log.read_text())
+        assert compile_args[:4] == ["-m", "simpler_setup.tools.scene_test_compile", "examples", "tests/st"]
+        assert rdma_ignore in compile_args
+        assert compile_args[compile_args.index("--manual") + 1] == manual
     if partition:
         assert args[args.index("-m", 2) + 1] == partition
     if filename == "main":
@@ -447,4 +577,8 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
         assert args[args.index("--exclude-level") + 1] == "4"
     else:
         assert (session_limit, device_limit) == ("600", "1800")
-        assert "--manual" not in args and "--exclude-level" not in args
+        assert "--manual" not in args
+        if filename == "sdma":
+            assert args[args.index("--exclude-level") + 1] == "4"
+        else:
+            assert "--exclude-level" not in args

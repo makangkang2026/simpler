@@ -48,7 +48,8 @@ struct NativeRunContext {
 
     NativeRunContext(
         Runner *runner_in, const CallConfig &config_in, uint64_t trace_hid_in, const NativeRunDescriptor &descriptor_in,
-        const HostApiOps *host_api_ops, RegionBanks banks_in
+        const HostApiOps *host_api_ops, RegionBanks banks_in, HostApi::AcquireSplitStaging split_staging = nullptr,
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
     ) :
         runner(runner_in),
         config(config_in),
@@ -56,7 +57,8 @@ struct NativeRunContext {
         banks(banks_in),
         host_api(
             runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
-            HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0}
+            HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0},
+            split_staging, feedback_mode
         ),
         trace_hid(trace_hid_in) {
         // Publish the storage tag only after every potentially-throwing member
@@ -94,6 +96,7 @@ struct NativeRunContext {
     long long runner_trace_start_ns{0};
     uint64_t clock_log_offset{0};
     int completion_rc{-1};
+    int l0_capture_rc{0};
     bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};

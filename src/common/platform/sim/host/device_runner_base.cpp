@@ -156,7 +156,7 @@ SimDeviceRunnerBase::RunResourceStaging SimDeviceRunnerBase::build_run_resources
     staged.retained_temp_addrs = RunResourceSlots<void *>::build(granted);
     staged.retained_temp_sizes = RunResourceSlots<size_t>::build(granted);
     staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
-    staged.scheduler_state_storage = RunResourceSlots<RetainedSchedulerStorage>::build(granted);
+    staged.scheduler_state_storage = RunResourceSlots<SchedulerBindStorage>::build(granted);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
@@ -763,7 +763,8 @@ void SimDeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr,
 }
 
 int SimDeviceRunnerBase::acquire_scheduler_state_storage(
-    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
     if (device_out != nullptr) *device_out = nullptr;
     if (host_out != nullptr) *host_out = nullptr;
@@ -772,7 +773,9 @@ int SimDeviceRunnerBase::acquire_scheduler_state_storage(
         LOG_ERROR("scheduler-state storage: refusing slot %u on a runner that cannot accept a run", pipeline_slot);
         return -1;
     }
-    const RetainedSchedulerStorage::Status status = scheduler_state_storage_[pipeline_slot].acquire(
+    auto &slot = scheduler_state_storage_[pipeline_slot];
+    auto &storage = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
+    const RetainedSchedulerStorage::Status status = storage.acquire(
         bytes, alignment,
         [this](size_t raw_bytes) {
             return mem_alloc_.alloc(raw_bytes);
@@ -792,11 +795,13 @@ int SimDeviceRunnerBase::acquire_scheduler_state_storage(
 
 int SimDeviceRunnerBase::release_scheduler_state_storage() {
     int first_error = 0;
-    for (RetainedSchedulerStorage &entry : scheduler_state_storage_) {
-        const int rc = entry.release([this](void *ptr) {
-            return mem_alloc_.free(ptr);
-        });
-        if (rc != 0 && first_error == 0) first_error = rc;
+    for (auto &entry : scheduler_state_storage_) {
+        for (auto *storage : {&entry.execution, &entry.profiling}) {
+            const int rc = storage->release([this](void *ptr) {
+                return mem_alloc_.free(ptr);
+            });
+            if (rc != 0 && first_error == 0) first_error = rc;
+        }
     }
     return first_error;
 }
@@ -969,7 +974,7 @@ int SimDeviceRunnerBase::record_device_orch_callable(
 
 int SimDeviceRunnerBase::record_host_orch_callable(
     int32_t callable_id, uint64_t chip_buffer_hash, void *host_dlopen_handle, void *host_orch_func_ptr,
-    std::vector<ArgDirection> signature
+    std::vector<ArgDirection> signature, bool calendar_pgo_disabled
 ) {
     if (callable_id < 0 || callable_id >= MAX_REGISTERED_CALLABLE_IDS) {
         LOG_ERROR(
@@ -994,6 +999,7 @@ int SimDeviceRunnerBase::record_host_orch_callable(
     state.chip_buffer_hash = chip_buffer_hash;
     state.host_dlopen_handle = host_dlopen_handle;
     state.host_orch_func_ptr = host_orch_func_ptr;
+    state.calendar_pgo_disabled = calendar_pgo_disabled;
     state.signature = std::move(signature);
     const bool inserted = callables_.emplace(callable_id, std::move(state)).second;
     if (!inserted) {
@@ -1025,14 +1031,18 @@ int SimDeviceRunnerBase::unregister_callable(int32_t callable_id) {
 
 bool SimDeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
 
-std::shared_ptr<void>
-SimDeviceRunnerBase::acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)()) {
+std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
+    int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+) {
+    const bool is_calendar_cache = kind == CallableHostStateKind::CalendarCache;
+    if (is_calendar_cache && calendar_pgo_disabled_) return {};
     const std::lock_guard<std::mutex> lock(callable_registration_mu_);
     auto it = callables_.find(callable_id);
     if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
-    auto &cache = it->second.calendar_cache;
-    if (cache == nullptr) cache = factory();
-    return cache;
+    if (is_calendar_cache && it->second.calendar_pgo_disabled) return {};
+    auto &state = is_calendar_cache ? it->second.calendar_cache : it->second.graph_config_structures;
+    if (state == nullptr) state = factory();
+    return state;
 }
 
 // Per-run binding half, defined in each runtime's runtime_maker.cpp and linked
@@ -1076,7 +1086,7 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
     );
     // The AICPU dispatches the orch SO via this callable_id; the SO descriptor
     // was already delivered at launch_device_register time.
-    runtime.set_active_callable_id(callable_id);
+    runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
 
     // Per-run binding. host_orch_func_ptr + signature come from CallableState and
     // stay inside the runner — no longer returned to the c_api.
@@ -1733,7 +1743,7 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
             dlclose(h);
         delete[] scratch;
     });
-    std::memcpy(scratch, callable, layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch);
 
     // Per-child dlopen + dlsym kernel_entry + register pto-sim hooks, then
     // patch the child's resolved_addr_ to the function pointer.

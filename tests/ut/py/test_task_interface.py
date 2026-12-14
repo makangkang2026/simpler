@@ -56,6 +56,7 @@ from simpler.task_interface import (
     RemoteBufferExport,
     RemoteBufferHandle,
     RemoteTensorRef,
+    TensorTransfer,
     _remote_sidecar_for,
 )
 
@@ -97,7 +98,9 @@ def _ref_addr(ref: Tensor) -> int:
     return int.from_bytes(bytes(ref.buffer.body)[:8], "little")
 
 
-def _remote_arg_tensor(shapes, nbytes, owner_worker_id=2, buffer_id=9, generation=1, byte_offset=0):
+def _remote_arg_tensor(
+    shapes, nbytes, owner_worker_id=2, buffer_id=9, generation=1, byte_offset=0, address_space=AddressSpace.HOST
+):
     """The per-argument record a remote L3 TASK carries: the submitter's REMOTE_SIDECAR placeholder."""
     return remote_sidecar_tensor(
         shapes=tuple(shapes),
@@ -106,7 +109,7 @@ def _remote_arg_tensor(shapes, nbytes, owner_worker_id=2, buffer_id=9, generatio
         owner_worker_id=owner_worker_id,
         buffer_id=buffer_id,
         generation=generation,
-        address_space=AddressSpace.HOST,
+        address_space=address_space,
         byte_offset=int(byte_offset),
     )
 
@@ -1240,7 +1243,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import decode_task_payload
 
         prefix = b"/tmp/remote-scope"
-        config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
+        config = struct.pack("<8i", 5, 0, 1, 0, 0, 0, 1, 128) + struct.pack("<I", len(prefix)) + prefix
         args = struct.pack("<IIII", 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
@@ -1248,9 +1251,19 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         assert payload.config.aicpu_thread_num == 5
         assert payload.config.enable_scope_stats is True
+        assert payload.config.core_swimlane_ring_size_mib == 128
         assert payload.config.output_prefix == prefix.decode()
 
-    def test_host_inline_descriptor_materializes_local_tensor_data(self):
+    @pytest.mark.parametrize(
+        ("flags", "tag", "transfer", "address_space"),
+        [
+            (0, TensorArgType.INPUT, TensorTransfer.H2D, AddressSpace.HOST),
+            (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.HOST),
+            (0x27, TensorArgType.INOUT, TensorTransfer.H2D, AddressSpace.HOST),
+            (0x23, TensorArgType.INOUT, TensorTransfer.NONE, AddressSpace.DEVICE),
+        ],
+    )
+    def test_host_inline_descriptor_materializes_local_tensor_data(self, flags, tag, transfer, address_space):
         from simpler.remote_l3_protocol import (
             RemoteAddressSpace as WireRemoteAddressSpace,
         )
@@ -1261,7 +1274,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         )
         from simpler.remote_l3_session import _materialize_task_args
 
-        tensor = _remote_arg_tensor((4,), nbytes=4)
+        tensor = _remote_arg_tensor((4,), nbytes=4, address_space=address_space)
         desc = RemoteTensorDesc(
             address_space=WireRemoteAddressSpace.HOST_INLINE,
             owner_worker_id=0,
@@ -1273,21 +1286,48 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             generation=0,
             inline_payload_offset=0,
             inline_payload_len=4,
-            flags=0,
+            flags=flags,
         )
         wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(True, desc),), (), b"abcd")
 
+        if address_space == AddressSpace.DEVICE:
+
+            def reject_allocation(_):
+                raise AssertionError("a DEVICE placeholder must be rejected before creating a Host buffer")
+
+            with pytest.raises(ValueError, match="requires a HOST tensor"):
+                _materialize_task_args(
+                    wire,
+                    {},
+                    worker_id=3,
+                    mint_inline_buffer=reject_allocation,
+                    host_writebacks=[],
+                    forward_mapped_host=True,
+                )
+            return
+
+        writebacks = []
         args, inline_backings = _materialize_task_args(
-            wire, {}, worker_id=3, mint_inline_buffer=_session_buffer_minter()
+            wire,
+            {},
+            worker_id=3,
+            mint_inline_buffer=_session_buffer_minter(),
+            host_writebacks=writebacks,
+            forward_mapped_host=bool(flags),
         )
 
-        assert len(inline_backings) == 1
-        backing = inline_backings[0]
-        arg = args.tensor(0)
-        assert arg.buffer.identity == backing.identity
-        assert arg.byte_offset == 0
-        assert ctypes.string_at(backing.base, 4) == b"abcd"
-        backing.close()
+        try:
+            backing = inline_backings[0]
+            arg = args.tensor(0)
+            assert arg.buffer.identity == backing.identity
+            assert arg.byte_offset == 0
+            assert args.tag(0) == tag
+            assert args.transfer(0) == transfer
+            assert writebacks == ([backing] if flags else [])
+            assert ctypes.string_at(backing.base, 4) == b"abcd"
+        finally:
+            for backing in reversed(inline_backings):
+                backing.close()
 
     def test_host_inline_backing_is_released_when_the_caller_closes_it(self):
         from simpler.remote_l3_protocol import (
@@ -1602,6 +1642,29 @@ class TestCoreCallable:
         assert "CoreCallable" in r
         assert "sig_count=2" in r
         assert "binary_size=8" in r
+        assert cc.binary_align == 0
+
+    def test_binary_align_from_extracted_text(self):
+        from simpler_setup.elf_parser import ExtractedText
+
+        tagged_256 = ExtractedText._from_bytes(b"\x00" * 16, 256)
+        cc_tagged = CoreCallable.build(signature=[ArgDirection.IN], binary=tagged_256)
+        assert cc_tagged.binary_align == 256
+
+        tagged_4 = ExtractedText._from_bytes(b"\x00" * 16, 4)
+        cc_floor = CoreCallable.build(signature=[ArgDirection.IN], binary=tagged_4)
+        assert cc_floor.binary_align == 16
+
+    def test_explicit_alignment_argument_is_not_supported(self):
+        with pytest.raises(TypeError, match="binary_align"):
+            CoreCallable.build(signature=[], binary=b"\x00" * 16, binary_align=256)
+
+    def test_bytes_subclass_with_user_alignment_is_not_extracted_text(self):
+        class UntaggedKernel(bytes):
+            alignment = 256
+
+        child = CoreCallable.build(signature=[], binary=UntaggedKernel(b"\x00" * 16))
+        assert child.binary_align == 0
 
 
 # ============================================================================
@@ -1675,18 +1738,31 @@ class TestChipCallable:
         assert chip.child_func_id(1) == 20
 
     def test_child_alignment(self):
-        """All child offsets must be multiples of 64."""
-        child0 = self._make_child([ArgDirection.IN], b"\x01" * 7)
-        child1 = self._make_child([ArgDirection.OUT], b"\x02" * 100)
-        child2 = self._make_child([ArgDirection.SCALAR], b"\x03" * 1)
+        """Each child binary must land on its declared alignment from ChipCallable base."""
+        from simpler_setup.elf_parser import ExtractedText
+
+        child0 = CoreCallable.build(signature=[ArgDirection.IN], binary=ExtractedText._from_bytes(b"\x01" * 7, 4))
+        child1 = CoreCallable.build(signature=[ArgDirection.OUT], binary=ExtractedText._from_bytes(b"\x02" * 100, 256))
+        child2 = CoreCallable.build(signature=[ArgDirection.SCALAR], binary=ExtractedText._from_bytes(b"\x03", 64))
+        child3 = CoreCallable.build(
+            signature=[ArgDirection.INOUT], binary=ExtractedText._from_bytes(b"\x04" * 33, 4096)
+        )
         chip = ChipCallable.build(
             signature=[ArgDirection.IN],
             func_name="test_func",
             binary=b"\xbb" * 10,
-            children=[(1, child0), (2, child1), (3, child2)],
+            children=[(1, child0), (2, child1), (3, child2), (4, child3)],
         )
-        for i in range(chip.child_count):
-            assert chip.child_offset(i) % 64 == 0, f"child_offset({i}) = {chip.child_offset(i)} not aligned to 64"
+        expected_aligns = [16, 256, 64, 4096]
+        chip_header_size = 17568
+        core_binary_offset = 192
+        for i, expected_align in enumerate(expected_aligns):
+            assert chip.child(i).binary_align == expected_align
+            assert chip.child_offset(i) % 16 == 0
+            total_text_offset = chip_header_size + chip.child_offset(i) + core_binary_offset
+            assert total_text_offset % expected_align == 0, (
+                f"child {i} total_text_offset={total_text_offset} not aligned to {expected_align}"
+            )
 
     def test_no_children(self):
         chip = ChipCallable.build(

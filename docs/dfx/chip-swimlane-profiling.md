@@ -141,12 +141,46 @@ Each type is numbered from zero using the complete captured core list, so idle
 cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
 `AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
 
-To export a native Perfetto file from the converted L2 JSON, install
-`perfetto==0.59.1` in the project environment and run
+For a native L1 or L2 Perfetto file, install `perfetto==0.59.1` and run
+`python -m simpler_setup.tools.swimlane_converter chip_swimlane_records.json -o graph.pftrace`.
+An existing converted JSON can also be packed with
 `python -m simpler_setup.tools.l2_pftrace trace.json trace.pftrace`.
+
+A5 HBG calendar captures with native Graphs include a Host-side `graph_instances`
+table. `G0#1/t2` means local task 2 in the second invocation of Graph definition
+G0 (labels start at zero). A definition is scoped to the registered callable
+content. Each invocation is identified by its rank, run epoch and Graph shell. Choose the colour grouping when exporting the same
+capture to a native Perfetto file:
+
+| Converter option | Worker slices | L2 handoff bars |
+| ---------------- | ------------- | --------------- |
+| `--graph-color-by graph` (default) | Up to eight hue families for the visible definitions. Local tasks alternate shades and the members of a task share a colour. | Pale shade of the destination definition. |
+| `--graph-color-by instance` | One solid colour for all kernels, blocks and lanes of an invocation. Repeated invocations of a definition receive separate colours in shell order. | Same colour as the destination invocation. The label identifies both endpoints. |
+
+For example, add `--graph-color-by instance -o by-instance.pftrace` to the
+converter command to follow the transition from `G0#0` to `G0#1`. Each slice
+keeps its measured start and end, including gaps and overlaps between kernels.
+Inner scheduling slices retain their function and operation labels. Instance
+mode draws from the native hue range, so it can distinguish more than eight
+invocations. Use the instance labels to identify close colours in a large trace.
+The Chrome JSON importer may colour by slice name; the native file carries
+the colour correlation keys.
+
 The native format preserves physical track order, task colors and dependency
 arrows across ranks. Counter series emitted by `--overhead` appear as native
-Perfetto counter tracks.
+Perfetto counter tracks. For a recorded model window, export to `.json` or
+`.json.gz` to retain the clock domain and the link to its Host preparation file.
+
+Native traces embed the converter's complete JSON metadata in the Perfetto
+metadata table. For an offline capture, inspect it in Perfetto SQL:
+
+```sql
+SELECT str_value FROM metadata WHERE name = 'cr-simpler.swimlane';
+```
+
+Check `trace_status` and `cross_domain_latency_available` before interpreting
+Host-to-device gaps. For a multi-rank export, `cross_rank_uncertainty_ns`
+gives the uncertainty of the relative placement.
 
 ### A5 HBG calendar
 
@@ -154,41 +188,130 @@ Perfetto counter tracks.
 | ----- | ------ | ----- |
 | L0 | AICore wall from the first kernel start to the last kernel's output fence | Coarse run wall in strace when enabled |
 | L1 | Actual kernel entry to return for every task, block and participating role | Assists streaming the AICore records |
-| L2 | Calendar range entry, Graph watermark observed, row begin, inputs satisfied, READY, kernel return, output fence, DONE issue, and row retirement. Defer records link registration with the polling core, signal observation and DONE issue | Core READY publication, Graph materialization and each published watermark, sink and deferred completion observation, and assistant shutdown wait |
-| L3 | Adds scalar intervals for row decoding, range entry and exit, dependency checks, local MIX rendezvous, argument binding, output fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
+| L2 | `SyncAll` issue and receive, row begin, inputs satisfied, READY, kernel return, output fence, DONE issue, and row retirement. Defer records link registration with the polling core, signal observation and DONE issue | Core READY publication, per-thread Calendar preparation with task and byte totals, completion observation, and assistant shutdown wait |
+| L3 | Adds scalar intervals for row decoding, boundary synchronization, dependency checks, local MIX rendezvous, argument binding, output fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
 | L4 | Adds instrumented GM, SSBUF and SoC SRAM operations and retains sub-µs scalar intervals. SoC SRAM reads show the address and observed word. Atomic ADD and OR show the command address and operand at issue | L2 records and existing Host preparation capture |
+
+The L2 scheduler record ends at kernel return. L3 and L4 also record the end of the output fence.
+When selecting L2 instrumentation, omit a dedicated timing slice for an operation whose P99 across
+the full suite is below 100 ns. Keep milestones that bound another scheduling interval, such as the
+consumer's first confirmation that its dependencies are satisfied.
 
 **Worker View** uses the physical lanes `Cluster NN · C`, `V0` and `V1`.
 A slice identifies its run, Graph invocation and inner task where applicable,
 block and role. **Scheduler View** uses the same core names and records the
-calendar transitions before and after the kernel interval. MIX followers mark
+calendar transitions before and after the kernel interval. At L3 and L4, MIX followers mark
 when they observe the local release. The participating lane responsible for
 dependencies records when its inputs are satisfied and when it can enter.
-**AICPU Lifecycle** uses the executing AICPU thread for each operation. Match
-Graph materialization to an AICore wait by the shell task and the watermark.
-Publication is timestamped after the AICPU cache flush, and observation is
-timestamped after the first successful AICore test of the required value.
+**AICPU Lifecycle** uses the executing AICPU thread for each operation.
+All Calendar preparation intervals end before START. Scheduler View identifies
+each synchronization by its boundary ordinal and physical lane.
 
-DONE issue timestamps mark when the producer issues its counter write.
-A successor's inputs-satisfied marker records when its dependencies have
-passed the runtime check. At L4 the individual read intervals expose timing
-and observed values. A deferred row retires locally after registration while
-its logical completion remains pending. The trace names the producer on
-the polling core's first poll, signal observation, and deferred DONE
-issue. At L2, DAG arrows from `deps.json` reach every visible consumer
-execution. The **Read row and wait for inputs** slice shows the recorded
-dependency sources from the same logical graph. Rows that enter without a
-local rendezvous or an input wait still record row entry. Checking an
-already-settled deferred condition after a completion barrier does not create
-an input wait slice.
+The A5 HBG calendar reserves task timing records per worker. L2 uses 88 bytes per record to capture the
+row start, input wait and completion checkpoint. L3 and L4 use a 48-byte record for kernel and output-fence
+timestamps and store their other events separately. Each worker's partition starts on a 64-byte boundary.
+At 108 workers and the limit of 65,536 records per worker, the task timing table occupies 594 MiB at L2
+and 324 MiB at L3 or L4. L0 and L1 do not reserve this table.
+
+L2 measures a consumer's wait from its first dependency check to the first
+successful confirmation of all required inputs. The wait slice identifies
+the successful path: immediate proof, a periodic counter check, a direct counter check, a local MIX release, a hardware
+barrier, a deferred completion or a watermark observation. A hardware barrier
+acquired at kernel entry can confirm inputs after dispatch. A MIX follower
+that observes SSBUF release records its own observation. When the MIX leader polls
+peer arrivals, its Scheduler View shows the start and end of the SSBUF wait and
+names the peer lanes. Its subsequent input check has a separate interval. A row
+with no dependency check has no measured wait interval. A deferred condition
+that has already settled at the completion barrier adds no input wait slice.
+
+Paced waits report the number of completion-check rounds. One round can inspect
+multiple inputs. The consumer records its first successful observation, while
+the producer records the issue of its DONE credit. The difference can include
+previous work, checks of other inputs and the polling interval. L4 also shows
+individual instrumented reads and their observed values.
+
+Deferred completion links registration, the polling core's first check,
+its signal observation and its DONE issue to the original producer.
+DAG arrows from `deps.json` reach visible consumers. In L2, a handoff bar belongs
+to the worker on which its timestamps were captured. Within
+`percounter_calendar_execute_lane`, `percounter_load_calendar_binding`
+reads the row, dispatch and callable from GM. A binding prepared during the
+preceding row's completion barrier is reused on entry. Predicate selection can
+postpone the callable read. The lane invokes the kernel, publishes
+completion and advances the row. Dispatch and local completion timestamps
+remain available in the interval details alongside the first successful input
+confirmation.
+
+L2 separates observed binding work from waits for cross-core notifications.
+Binding intervals include the work in the call that reads the row's callable
+and argument metadata. A binding prepared by a predecessor has its own
+measured interval. The lane's row index and entry timestamps identify each
+business row, without identifying a Graph or an assembly range.
+
+SyncAll issue and receive records identify the hardware handoff. A final
+`percounter_calendar_wait_exit` interval measures the whole call on the
+worker assigned the outstanding completion waits. L2 emits one record for
+a final wait lasting at least 1 µs, with the tasks and cumulative completion
+thresholds from the host calendar. Handoff summaries keep measured intervals
+separate from uncovered caller time; they do not attribute the uncovered
+time to an unmeasured callee.
+
+On each worker the Scheduler View shows preparation from the first observed row
+entry to its kernel start, followed by handoffs from each kernel return to the
+next kernel start. The arrow names successive executions on that worker.
+`Finish` labels the returning task's completion work, `Prepare` labels the
+task whose binding is being loaded, and `Wait` labels the task awaiting an
+input or MIX member. A worker can preload its next task before finishing
+the previous task's completion barrier. `Begin processing … on this core`
+marks entry into the task's calendar row, even when the binding was preloaded.
+`Inputs ready` marks the consumer's first recorded confirmation. When a HWTS
+acquire and its input observation share the same start clock, one bar ends at
+the timestamp recorded after confirmation. The marker shows when readiness was
+observed. An explicit `wait_function` identifies the path taken. The bar also
+includes confirmation overhead, so it contributes to notification wait time only.
+Calendar-wide synchronization and exit waits are labeled `Calendar boundary`.
+Click the handoff to see inclusive times per recorded function and operation class, and the
+wall time outside the union of measured slices. A wait with only a recorded
+source has its own slice and carries no individual function attribution.
+For a handoff with a recorded row index and more than 1 µs of caller time
+outside measured slices in total, the view draws each uncovered interval.
+The labels give its actual bounding checkpoints or measured calls and the
+enclosing function. Dispatch to kernel start lies within `percounter_run_task`.
+The handoff's `phase_exclusive_us` partitions its wall time by owner. A
+measured successor binding counts as preparation even during the outgoing
+row. Caller time up to the outgoing kernel's completion checkpoint counts as
+`Finish`. The remaining gap before the next row begins counts as `Finish`
+only for consecutive row indices with no intervening non-kernel DONE on the
+same worker. Otherwise it is an `Unresolved row transition`, including when
+a control or predicate-skipped row ran between kernels. Recorded waits retain
+their owner. Caller time after the incoming row begins counts as preparation.
+When a measured slice crosses a handoff boundary, the summary appears as an
+instant with the same timing details. The last predecessor return and DONE
+issue are shown as DAG references. L3/L4 records additional Scalar functions.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
-defer register and defer completion timing slots. The AICore Scheduler track
+defer register and defer completion timing slots. On A5, eager Kernel calls
+can train a calendar with all diagnostics disabled. On a cache miss, the
+final AICPU callback confirms the run epoch in the calendar's sample storage
+after all callbacks succeed. For an unprofiled eager Kernel, a background job
+reads the epoch and timing rows from that run's retained scheduler storage and
+trains the plan. Calls submitted while training is pending can use the initial
+plan. Later calls hit the stored plan. The runner reserves ordinary execution
+storage before attempting a private sample. If the feedback job is busy or the
+private allocation fails, the call uses the reserved storage and a later call
+can train the same key. Diagnostic eager calls train synchronously in ordinary
+storage. Caller-owned capture nodes reuse execution storage and can use an
+already trained plan. After a device fault, polling reports the
+fault while the sample retains its storage. Runner teardown waits for the
+reader before resetting its context.
+The AICore Scheduler track
 at L3/L4 explains scalar scheduling work. The Worker View carries kernel
 execution. Check capture status for bounded-buffer drops before attributing
-missing events to the scheduler. Measure L2 inflation with mean AICore wall
-at L2 and L0 for the same workload and device.
+missing events to the scheduler. Measure inflation as the L2 mean AICore wall
+divided by the L0 mean for the same workload and device, minus one. Compare
+same-worker handoffs and full-wave launch spans against L1 to check that
+local distortion is visible even when the two wall times are close.
 
 Raw A5 HBG captures declare `metadata.scheduler_model = "calendar"` and
 `metadata.runtime = "host_build_graph"`. L1 rows include block index and block
@@ -1083,18 +1206,22 @@ and ends at `end_time_us`; the kernel-only duration remains available as
 `kernel-duration-us`, and the receive→start setup interval remains
 available as `local_setup_us` in the task's hover args.
 
-**Task labeling (AICore View and AICPU View) depends entirely on
-whether a `deps.json` is present** (see
+**Task labels in the AICore and AICPU views** use the kernel name when
+`deps.json` identifies it (see
 [§3.5](#35-dependency-arrows-from-dep_gen)). Here `<task-id>` is the
 runtime-specific display label: HBG uses `tY`, `gXtY`, or `pY`; TMR
 uses `rXtY` for every ring, including `r0tY`.
+
+For A5 HBG L1/L2 Graph members with a captured definition, the Worker label
+adds the invocation and local task, for example `G0#0/t2 · task` when the
+kernel name is unavailable. Other tasks follow these rules.
 
 - **With `deps.json`** — each task shows `func_name(<task-id>)` (or
   `func_<id>(<task-id>)` when no name map), and dependency arrows are
   drawn in the task views.
 - **Without `deps.json`** — the host never records `func_id` (it's
   `-1` on disk), so the converter cannot tell tasks apart by
-  function. Every task in **both** views is labeled `task(<task-id>)` —
+  function. The fallback label in both views is `task(<task-id>)` —
   distinguished only by id — and no arrows are drawn (the converter
   prints a one-line hint). Re-run with `--enable-dep-gen` (or join an
   existing `deps.json`) to recover names and arrows.

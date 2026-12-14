@@ -127,12 +127,20 @@ class TestPreparedCallableHbgA5(SceneTestCase):
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        *,
+        enable_core_swimlane=False,
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
         orch_sig = self.CALLABLE.get("orchestration", {}).get("signature", [])
 
-        config = self._build_config(config_dict)
+        config = self._build_config(
+            config_dict,
+            enable_core_swimlane=enable_core_swimlane,
+            core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
+            output_prefix=output_prefix,
+        )
         chip_worker = self._chip_worker(worker)
 
         chip_worker.register_callable(_SLOT_PRIMARY, callable_obj)

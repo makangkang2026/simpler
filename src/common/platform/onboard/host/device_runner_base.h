@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -77,6 +78,7 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
 #include "host/child_memory_host_view.h"
@@ -122,6 +124,7 @@ struct PreparedSubmissionStorage {
     void *device_wall{nullptr};
 };
 
+enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 /**
@@ -403,7 +406,7 @@ public:
     // device and RTS context without changing them. Also used for abandoning
     // an unlaunched run.
     int enter_run_thread();
-    int validate_caller_stream(rtStream_t caller);
+    int validate_caller_stream(rtStream_t caller, bool reject_capture = false);
     // A borrowed environment must be current before resource mutation. An
     // owned environment has no caller binding to validate; enter_run_thread
     // performs its thread attachment before device work.
@@ -545,21 +548,39 @@ public:
         return caller_device_buffers_.has_domain_owner(session, allocation);
     }
 
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.start_domain_session_release(session);
+    }
+
     bool begin_domain_session_release(uint64_t session) {
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        if (outcome != SIMPLER_DOMAIN_RELEASE_CONFIRMED && outcome != SIMPLER_DOMAIN_RELEASE_UNCONFIRMED) return false;
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
+    }
+
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.start_domain_release(session, allocation);
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED)
+            return caller_device_buffers_.finish_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED)
+            return caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+        return false;
     }
 
     /** Detach only the exact currently reserved capture carrier from its retained references. */
@@ -610,12 +631,14 @@ public:
     );
     /**
      * Prepare slot-local initialization bytes and select a device destination.
-     * Serialized launches share a capacity-fitting destination. Profiling reads
-     * its device image after execution and therefore uses a run-owned target.
+     * Serialized launches share a capacity-fitting scratch destination.
+     * Profiling storage remains private to the run through readback.
      */
     int acquire_scheduler_state_storage(
-        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out
+        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
     );
+    void submit_calendar_feedback(std::function<void()> feedback);
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
         return -1;
@@ -702,6 +725,8 @@ public:
     /** Mark this context's ownership state unproven. */
     void mark_teardown_unresolved() noexcept { teardown_proof_ = TeardownProof::Unresolved; }
 
+    using RetainedStagingBytes = size_t (*)(const ChipStorageTaskArgs *, const ArgDirection *, size_t);
+
     /**
      * Release obsolete workspace generations whose consumers have all
      * finished, and compact fully released ledger records. A nonzero staging
@@ -712,7 +737,10 @@ public:
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete(uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr);
+    int reclaim_workspace_obsolete(
+        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr, int32_t callable_id = -1,
+        RetainedStagingBytes retained_staging_bytes = nullptr
+    );
 
     /**
      * Fill one workspace report. False when this context is not managed.
@@ -780,10 +808,7 @@ public:
      * @return 0 when the slot holds no plan for this epoch afterwards
      */
     // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan) {
-        if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
-        auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
-    }
+    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan);
     int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);
 
     /**
@@ -906,12 +931,15 @@ public:
      *
      * Managed contexts answer from the ledger; unmanaged ones allocate exactly
      * as `RetainedTempBump` did on its own. Either way the slot ends up naming
-     * the returned block, and a failure leaves the previous block named and
-     * intact.
+     * the returned block on success. Under pressure, a managed slot can
+     * release its idle, undersized backing before retrying.
      *
      * @return 0 on success, non-zero when no block of `bytes` could be had
      */
     int acquire_retained_temp(uint32_t pipeline_slot, std::size_t bytes, void **addr_out, std::size_t *size_out);
+    int acquire_split_staging(
+        uint32_t slot, std::size_t input_bytes, std::size_t retained_bytes, void **input, void **retained
+    );
     /**
      * Map a device buffer into the host address space and return a
      * host-readable VA (or nullptr on failure); the paired unregister releases
@@ -1307,7 +1335,8 @@ public:
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
     int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
-    int peer_cancel_wait_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
      * The boundary completion this run's own drain or poll observed, or
@@ -1421,7 +1450,7 @@ public:
      */
     int record_host_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, void *host_dlopen_handle,
-        void *host_orch_func_ptr, std::vector<ArgDirection> signature
+        void *host_orch_func_ptr, std::vector<ArgDirection> signature, bool calendar_pgo_disabled
     );
 
     /**
@@ -1432,7 +1461,9 @@ public:
      * @return 0 on success or if the id was not registered.
      */
     int unregister_callable(int32_t callable_id);
-    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)());
+    std::shared_ptr<void>
+    acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
+    void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
 
     /**
      * True iff `callable_id` has registered state staged via
@@ -1596,6 +1627,8 @@ public:
      */
     virtual bool can_accept_run() const = 0;
 
+    const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
+
     /**
      * Whether the shared c_api may admit a new run on this runner.
      *
@@ -1677,6 +1710,8 @@ public:
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
             prepared_resources(std::move(other.prepared_resources)),
+            urma_report_source(std::exchange(other.urma_report_source, 0)),
+            urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
             stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
@@ -1692,6 +1727,7 @@ public:
             join(other.join),
             physical_complete(other.physical_complete),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
+            retirement_device_rc(other.retirement_device_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
             aicpu_fault_watch(std::exchange(other.aicpu_fault_watch, false)),
             aicpu_fault_sdk_rc(other.aicpu_fault_sdk_rc) {}
@@ -1718,6 +1754,8 @@ public:
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
         std::shared_ptr<const PreparedRunResources> prepared_resources;
+        uint64_t urma_report_source{0};
+        void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
         // retirement. The runner retains its Core stream and the caller owns
         // an aliased CPU stream. Neither preparation nor moving this state
@@ -1765,6 +1803,9 @@ public:
         NativeRunJoin join{};
         bool physical_complete{false};
         int retirement_diagnostics_rc{0};
+        // Sticky device failure discovered during retirement, after the run
+        // boundary completed. Later poll/wait calls must preserve this result.
+        int retirement_device_rc{0};
         uint32_t scheduler_runtime_mode{0};
         bool aicpu_fault_watch{false};
         int aicpu_fault_sdk_rc{0};
@@ -1788,6 +1829,11 @@ public:
         LaunchProgress progress{LaunchProgress::NotStarted};
         RunStreamPair::RetirementReceipt stream_retirement;
     };
+
+    bool observes_shared_program_streams(const PreparedExecution &run) const {
+        return !execution_mode_latch().is_kernel() && !run.caller_owns_submission && run.caller_stream == nullptr &&
+               run.streams.ready() && run.streams.aicpu == stream_aicpu_ && run.streams.aicore == stream_aicore_;
+    }
 
     /**
      * Whether `succ` may be ordered behind `pred` while both collect swimlane
@@ -2005,6 +2051,12 @@ public:
      * `InitArgs` carries no such field needs — the base fills the common ones.
      */
     virtual void fill_init_arch_fields(InitArgs & /*init_args*/) {}
+
+    // L0 has a device-wide sampler and per-run GM backing on A5 TMR.
+    virtual int validate_l0_ring_size(uint32_t /*requested_mib*/) const { return 0; }
+    virtual bool l0_can_admit_joined_run() const { return false; }
+    virtual bool withdraw_l0_run(uint64_t /*run_epoch*/) noexcept { return true; }
+    virtual bool flush_l0_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
 
     /**
      * Cross-run retention for the DepGen collector, which lives on the arch
@@ -2576,7 +2628,7 @@ protected:
      * still submitted nothing and can roll back.
      */
     int arm_run_fence(const PreparedExecution &prepared);
-    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink);
+    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;
 
@@ -2989,8 +3041,9 @@ protected:
     // bytes share one entry across cids; refcount drops on unregister and
     // finalize bulk-frees any leftovers.
     struct ChipCallableBuffer {
-        uint64_t chip_dev{0};  // device GM address of the ChipCallable header
-        size_t total_size{0};  // byte size of the device allocation, tables included
+        uint64_t chip_dev{0};       // aligned device GM address of the ChipCallable header
+        void *alloc_base{nullptr};  // raw device allocation returned by mem_alloc_.alloc()
+        size_t total_size{0};       // byte size of the device allocation, alignment headroom and tables included
         int refcount{0};
         // The entry exists only so a release whose free failed still has an
         // owner to retry through, and names no callable a caller may use: its
@@ -3009,6 +3062,10 @@ protected:
         // runtime whose device scheduler dispatches from them.
         uint64_t entry_table_dev{0};
         uint32_t table_len{0};
+
+        void *allocation_ptr() const noexcept {
+            return alloc_base != nullptr ? alloc_base : reinterpret_cast<void *>(chip_dev);
+        }
     };
     std::unordered_map<uint64_t, ChipCallableBuffer> chip_callable_buffers_;
 
@@ -3037,7 +3094,9 @@ protected:
         // hbg path (host already dlopen'd the orch SO)
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
+        std::shared_ptr<void> graph_config_structures;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -3045,6 +3104,7 @@ protected:
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
     std::mutex callable_registration_mu_;
+    bool calendar_pgo_disabled_{false};
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the
     // Worker's life and released by finalize_common(). Null unless the Worker
@@ -3088,6 +3148,7 @@ protected:
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
         NativeRunIdentity identity{};
     };
+    const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {
@@ -3245,6 +3306,16 @@ protected:
     RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
     std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
     int detach_retained_temporary(uint32_t slot);
+    struct StagingRequest {
+        WorkspaceManager::RegionKey region;
+        size_t bytes;
+        void **address;
+    };
+    int
+    acquire_managed_staging(uint32_t slot, StagingRequest request, void *exclude = nullptr, void **deferred = nullptr);
+    void *
+    reuse_staging(uint32_t slot, WorkspaceManager::RegionKey target, size_t &capacity, void *exclude, void **deferred);
+    int grow_staging(uint32_t slot, WorkspaceManager::RegionKey region, size_t bytes, void **address);
     // One pipeline slot's recorded Graph staging: host bytes the recorders
     // build their objects into and the bind packs into the run's AICPU launch
     // package. Grow-only and content-preserving, because a bind knows the run's
@@ -3256,13 +3327,21 @@ protected:
         std::vector<std::byte> bytes;
     };
     RunResourceSlots<RetainedGraphStaging> graph_staging_;
-    struct SchedulerBindStorage {
+    struct SchedulerBindRegion {
         AlignedImageStorage host;
         // Holds the chosen generation across bind until the prepared run takes it.
         std::shared_ptr<RetainedSchedulerStorage> device;
     };
+    struct SchedulerBindStorage {
+        SchedulerBindRegion execution;
+        SchedulerBindRegion profiling;
+    };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
+    std::mutex calendar_feedback_mutex_;
+    std::future<void> calendar_feedback_;
+    bool can_start_calendar_feedback_locked() const;
+    void drain_calendar_feedback();
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the

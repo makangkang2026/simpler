@@ -25,16 +25,23 @@ from .buffer import (
     Tensor,
 )
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
-from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType
+from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-PROTOCOL_VERSION = 5
+# CallConfig carries the per-subcore Core Swimlane ring size in MiB.
+PROTOCOL_VERSION = 6
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
 MAX_SCALARS = 4096
 MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
 HOST_INLINE_WRITEBACK = 1
+# Matches the optional Direct MPI L4 -> L3 metadata in remote_wire.h.
+HOST_INLINE_L3_ARGS = 1 << 1
+_HOST_INLINE_TRANSFER_SHIFT = 2
+_HOST_INLINE_TAG_SHIFT = 4
+_HOST_INLINE_TRANSFER_MASK = 0x3
+_HOST_INLINE_TAG_MASK = 0x7
 # Mirrors DESC_MAX_BYTES in src/common/task_interface/buffer.h. ``BufferDescriptor`` construction
 # re-checks it, so this bound only makes an over-long body fail at the field that carries it.
 MAX_BUFFER_DESCRIPTOR_BODY_BYTES = 32
@@ -55,6 +62,7 @@ FRAME_FLAG_GROUP_TARGET = 0x1
 FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
 HELLO_FEATURE_REMOTE_CHIP = 1 << 0
 FEATURE_TASK_CANCEL = 1 << 1
+HELLO_FEATURE_L3_HOST_ARGS = 1 << 2
 MAGIC = b"SLR3"
 
 
@@ -93,6 +101,7 @@ class ControlName(enum.IntEnum):
     FLUSH_DIAGNOSTICS = 33
     ALLOC_L2_DEVICE_BUFFER = 34
     COMMITTED_DEVICE_MEMORY = 35
+    MPI_SUB_CONTROL = 38
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -459,10 +468,12 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg = CallConfig()
     cfg.aicpu_thread_num = reader.i32()
     cfg.enable_chip_swimlane = reader.i32()
+    cfg.enable_core_swimlane = bool(reader.i32())
     cfg.enable_dump_args = reader.i32()
     cfg.enable_pmu = reader.i32()
     cfg.enable_dep_gen = bool(reader.i32())
     cfg.enable_scope_stats = bool(reader.i32())
+    cfg.core_swimlane_ring_size_mib = reader.i32()
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
     return cfg
@@ -523,14 +534,38 @@ def decode_remote_tensor_desc(reader: _Reader) -> RemoteTensorDesc:
     )
 
 
-def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int) -> None:
-    if desc.flags != 0 and not (
-        desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags == HOST_INLINE_WRITEBACK
-    ):
+def decode_host_inline_l3_args(flags: int, address_space: AddressSpace) -> tuple[TensorArgType, TensorTransfer] | None:
+    if not flags & HOST_INLINE_L3_ARGS:
+        if flags & ~HOST_INLINE_WRITEBACK:
+            raise ValueError("remote_wire: invalid RemoteTensorDesc flags")
+        return None
+    if address_space != AddressSpace.HOST:
+        raise ValueError("remote_wire: HOST_INLINE metadata requires a HOST tensor")
+    valid_flags = (
+        HOST_INLINE_WRITEBACK
+        | HOST_INLINE_L3_ARGS
+        | (_HOST_INLINE_TRANSFER_MASK << _HOST_INLINE_TRANSFER_SHIFT)
+        | (_HOST_INLINE_TAG_MASK << _HOST_INLINE_TAG_SHIFT)
+    )
+    if flags & ~valid_flags:
         raise ValueError("remote_wire: invalid RemoteTensorDesc flags")
+    try:
+        tag = TensorArgType((flags >> _HOST_INLINE_TAG_SHIFT) & _HOST_INLINE_TAG_MASK)
+        transfer = TensorTransfer((flags >> _HOST_INLINE_TRANSFER_SHIFT) & _HOST_INLINE_TRANSFER_MASK)
+    except ValueError as exc:
+        raise ValueError("remote_wire: invalid HOST_INLINE argument metadata") from exc
+    if transfer not in (TensorTransfer.NONE, TensorTransfer.H2D):
+        raise ValueError("remote_wire: invalid HOST_INLINE transfer")
+    if (tag != TensorArgType.INPUT) != bool(flags & HOST_INLINE_WRITEBACK):
+        raise ValueError("remote_wire: HOST_INLINE argument tag disagrees with writeback")
+    return tag, transfer
+
+
+def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int, address_space: AddressSpace) -> None:
     if desc.offset + desc.nbytes > 0xFFFFFFFFFFFFFFFF:
         raise ValueError("remote_wire: RemoteTensorDesc offset+nbytes overflows")
     if desc.address_space == RemoteAddressSpace.HOST_INLINE:
+        decode_host_inline_l3_args(desc.flags, address_space)
         if (
             desc.owner_worker_id != 0
             or desc.buffer_id != 0
@@ -544,6 +579,8 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int) -> None:
         if desc.inline_payload_offset + desc.inline_payload_len > inline_payload_len:
             raise ValueError("remote_wire: HOST_INLINE payload range exceeds inline arena")
     else:
+        if desc.flags != 0:
+            raise ValueError("remote_wire: invalid RemoteTensorDesc flags")
         if desc.inline_payload_offset != 0 or desc.inline_payload_len != 0:
             raise ValueError("remote_wire: non-HOST_INLINE inline fields must be zero")
         if desc.owner_worker_id < 0:
@@ -593,10 +630,11 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         raise ValueError("remote_wire: inline payload exceeds maximum")
     inline_payload = reader.raw(inline_len, "inline payload")
     reader.done("RemoteTaskArgs")
-    for sidecar in sidecars:
+    for index, tensor in enumerate(tensors):
+        sidecar = sidecars[index]
         if sidecar.present:
             assert sidecar.desc is not None
-            _validate_desc(sidecar.desc, len(inline_payload))
+            _validate_desc(sidecar.desc, len(inline_payload), tensor.buffer.address_space)
     return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains)
 
 

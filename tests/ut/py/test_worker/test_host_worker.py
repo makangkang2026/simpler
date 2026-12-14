@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -46,6 +47,7 @@ from simpler.task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_OFF_ERROR_MSG,
     ChipCallable,
+    CommMarkerCleanupError,
     DataType,
     TaskArgs,
     TensorArgType,
@@ -112,6 +114,7 @@ from ._harness import (
     ObservedCondition,
     chip_callable,
     fake_chip_l3,
+    install_fake_chip,
     requires_sim_binaries,
 )
 
@@ -815,6 +818,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         def get_orchestrator(self):
             return object()
 
+    depth_options: dict[str, Any] = {} if automatic else {"pipeline_depth": 2}
     worker = Worker(
         level=3,
         device_ids=[0, 1],
@@ -822,7 +826,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         platform="a2a3",
         runtime="host_build_graph",
         device_ips=None,
-        **({} if automatic else {"pipeline_depth": 2}),
+        **depth_options,
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
     depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
@@ -1448,7 +1452,7 @@ class _TwoFrameLoopHarness:
     def admissible_sets(self, index: int) -> int:
         return _mailbox_load_i32(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS)
 
-    def publish(
+    def publish(  # noqa: PLR0913 -- the harness sets individual fields of the dispatched frame
         self,
         index: int,
         dispatch_id: int,
@@ -1457,6 +1461,7 @@ class _TwoFrameLoopHarness:
         generation: int = 11,
         diagnostics: bool = False,
         chip_swimlane: int = 0,
+        core_swimlane: int = 0,
         task_slot: Optional[int] = None,
         group_index: int = 0,
         group_size: int = 1,
@@ -1499,8 +1504,9 @@ class _TwoFrameLoopHarness:
         try:
             frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = self.digest
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-            cfg_values = [0] * (6 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
+            cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
             cfg_values[1] = chip_swimlane
+            cfg_values[2] = core_swimlane
             cfg_values[3] = int(diagnostics)
             output_prefix = b"/tmp/simpler-test" if diagnostics or chip_swimlane else b""
             worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, output_prefix)
@@ -1653,6 +1659,39 @@ def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimla
         harness.wait_state(0, expected)
     finally:
         release.set()
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime", "l0", "expected"),
+    [
+        ("a5", "tensormap_and_ringbuffer", 1, True),
+        ("a5sim", "tensormap_and_ringbuffer", 1, False),
+        ("a5", "host_build_graph", 1, True),
+        ("a5sim", "host_build_graph", 1, False),
+        ("a5", "host_build_graph", 0, False),
+        ("a5", "tensormap_and_ringbuffer", 0, False),
+    ],
+)
+def test_chip_dispatch_marks_only_a5_l0_for_close(platform, runtime, l0, expected):
+    harness = _TwoFrameLoopHarness(chip_platform=platform, chip_runtime=runtime)
+    harness.cw._validate_execution_context = lambda: None
+    try:
+        assert not worker_mod._child_used_a5_l0(harness.shm)
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY, core_swimlane=l0)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+        assert harness.cw.launched[0].wait(5.0)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        harness.publish(1, 2)
+        assert harness.cw.launched[1].wait(5.0)
+        harness.cw.completed[1].set()
+        harness.wait_state(1, worker_mod._TASK_DONE)
+        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+    finally:
         harness.close()
 
 
@@ -2016,6 +2055,47 @@ def test_two_frame_observation_does_not_preempt_a_published_successor(monkeypatc
         harness.cw.completed[1].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
         harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.cw.completed[0].set()
+        harness.cw.completed[1].set()
+        harness.close()
+
+
+def test_two_frame_consumes_new_frame_before_observing_completed_run(monkeypatch):
+    harness = _TwoFrameLoopHarness(supports_concurrent_native_prepare=True, chip_runtime="host_build_graph")
+    ended = threading.Event()
+    frame_at_observation: list[int] = []
+    original_progress = _FakeChipRun._progress_observation
+    original_raise = _FakeChipRun._raise_if_failed
+
+    def progress(run):
+        if run.submission.slot_id != 0:
+            return original_progress(run)
+        if not ended.is_set():
+            harness.publish(1, 2, state=worker_mod._PREPARE_READY)
+            ended.set()
+        return True
+
+    def finish(run):
+        if run.submission.slot_id == 0 and ended.is_set():
+            frame_at_observation.append(_mailbox_load_i32(harness.frame_state_addr(1)))
+            harness.cw._finish(run)
+            return
+        original_raise(run)
+
+    monkeypatch.setattr(_FakeChipRun, "_progress_observation", progress)
+    monkeypatch.setattr(
+        _FakeChipRun, "_execution_ended", property(lambda run: run.submission.slot_id == 0 and ended.is_set())
+    )
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", finish)
+    try:
+        harness.publish(0, 1)
+        harness.start()
+        assert harness.cw.launched[0].wait(5.0)
+        obs_addr = harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED
+        _mailbox_store_i32(obs_addr, 1)
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        assert frame_at_observation == [worker_mod._IDLE]
     finally:
         harness.cw.completed[0].set()
         harness.cw.completed[1].set()
@@ -3141,14 +3221,73 @@ class TestLifecycle:
             assert _slot_for(hw, handle) >= 0
 
     @requires_sim_binaries
-    def test_prepare_chip_callable_surfaces_chip_child_register_failure(self, monkeypatch):
-        # The broadcast reaches the chip child rather than terminating in the
-        # parent: a native register that raises on the child comes back to the
-        # caller as REGISTER_PARTIAL_FAILURE, and the handle is rolled back.
+    def test_prepare_chip_callable_surfaces_chip_child_register_failure_on_retry(self, monkeypatch):
         with fake_chip_l3(monkeypatch, register_error="injected chip register failure") as hw:
-            with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
-                hw.register(chip_callable())
-            assert hw._callable_registry == {}
+            target = chip_callable()
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
+                    hw.register(target)
+                assert "injected chip register failure" in str(exc.value)
+                assert hw._callable_registry == {}
+
+    def test_l2_concurrent_callable_opt_out_propagates_native_failure(self, monkeypatch, tmp_path):
+        from simpler_setup.runtime_builder import RuntimeBinaries, RuntimeBuilder  # noqa: PLC0415
+
+        install_fake_chip(monkeypatch)
+        binaries = RuntimeBinaries(host_path=tmp_path / "host.so", aicpu_path=None, aicore_path=tmp_path / "core.so")
+        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda _builder, _runtime: binaries)
+        worker = Worker(level=2, platform="a5sim", runtime="host_build_graph", device_id=0)
+        native_entered = threading.Event()
+        release_native = threading.Event()
+        second_progress = threading.Event()
+        target = chip_callable()
+        try:
+            worker.init()
+            chip = worker._chip_worker
+            assert chip is not None
+            native_register = chip.register_callable
+            transaction_lock = worker._callable_transaction_lock
+
+            def register_native(cid, registered_target):
+                if registered_target is target:
+                    return native_register(cid, registered_target)
+                native_entered.set()
+                assert release_native.wait(10)
+                raise RuntimeError("runtime does not support callable-level Calendar PGO opt-out")
+
+            def observe_transaction_lock(digest):
+                lock = transaction_lock(digest)
+                if native_entered.is_set():
+                    second_progress.set()
+                return lock
+
+            def register_again():
+                try:
+                    return worker.register(target, disable_pgo=True)
+                finally:
+                    second_progress.set()
+
+            monkeypatch.setattr(chip, "register_callable", register_native)
+            monkeypatch.setattr(worker, "_callable_transaction_lock", observe_transaction_lock)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                try:
+                    first = executor.submit(worker.register, target, disable_pgo=True)
+                    assert native_entered.wait(5)
+                    second = executor.submit(register_again)
+                    assert second_progress.wait(5)
+                finally:
+                    release_native.set()
+                for attempt in (first, second):
+                    with pytest.raises(RuntimeError, match="callable-level Calendar PGO opt-out"):
+                        attempt.result(timeout=5)
+
+            assert not worker._identity_registry
+            assert not worker._callable_registry
+            assert not worker._live_handles
+            handle = worker.register(target)
+            worker.unregister(handle)
+        finally:
+            worker.close()
 
     def test_prepare_chip_callable_at_cid_overflow_raises(self):
         # cid budget is enforced under the new dynamic-prepare path.
@@ -6349,6 +6488,226 @@ class TestRunHandle:
         error = worker._cleanup_journal.drive_kinds({"domain-retirement"})
         assert isinstance(error, RuntimeError) and "unconfirmed" in str(error)
         assert not contested.freed and not worker._cleanup_journal.empty and entered == [7]
+
+    def test_domain_release_marker_cleanup_error_marks_freed_and_never_replays_free(self):
+        worker = Worker(level=3, num_sub_workers=0)
+        worker._config = {"platform": "a5"}
+        calls: dict[int, int] = {0: 0, 1: 0}
+        ccu_bindings: dict[int, tuple[int, int]] = {11: (7, 0)}
+        ccu_contexts: dict[str, tuple[int, int]] = {"ctx": (0, 7)}
+
+        class FakeChipWorker:
+            def __init__(self, chip_idx: int) -> None:
+                self._chip_idx = chip_idx
+
+            def comm_release_domain_windows(self, _handle: int, allocation_id: int, _n: int, _rank: int) -> None:
+                calls[self._chip_idx] += 1
+                if self._chip_idx == 0:
+                    raise CommMarkerCleanupError(
+                        f"comm_release_domain_windows marker cleanup failed with code -9 (alloc={allocation_id})"
+                    )
+
+            def comm_abort_domain_windows(self, *_args: Any) -> None:
+                raise AssertionError("abort path must not run for published release")
+
+        class FakeControlWorker:
+            def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                frame = bytearray(worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES)
+                encoded = req_name.encode("utf-8") + b"\x00"
+                frame[worker_mod._OFF_ARGS : worker_mod._OFF_ARGS + len(encoded)] = encoded
+                released, err = worker_mod._handle_ctrl_release_domain(
+                    cast(Any, FakeChipWorker(chip_idx)),
+                    memoryview(frame),
+                    base_comm_handle=1234,
+                )
+                for reg, binding in tuple(ccu_bindings.items()):
+                    if binding[0] == released:
+                        del ccu_bindings[reg]
+                for key, (_, alloc) in tuple(ccu_contexts.items()):
+                    if alloc == released:
+                        del ccu_contexts[key]
+                if err is not None:
+                    raise err
+
+        worker._worker = cast(Any, FakeControlWorker())
+        handle = worker_mod.CommDomainHandle(
+            name="marker-fail",
+            workers=(0, 1),
+            contexts={},
+            allocation_id=7,
+            _domain_size=2,
+            _domain_ranks={0: 0, 1: 1},
+            _release_fn=lambda _released: None,
+        )
+        worker._live_domains["marker-fail"] = handle
+
+        with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError, match="-9"):
+            worker._free_domain_without_active_uses(handle)
+        assert handle.freed is True
+        assert "marker-fail" not in worker._live_domains
+        assert ccu_bindings == {} and ccu_contexts == {}
+        assert calls == {0: 1, 1: 1}
+        with pytest.raises(worker_mod._DomainAdmissionStopped):
+            worker._check_domain_allocation_admission()
+
+        worker._defer_domain_retirement(handle)
+        assert worker._ordered_cleanup_error is None
+        assert worker._cleanup_journal.drive_kinds({"domain-retirement"}) is None
+
+        with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError, match="-9"):
+            worker._release_domain_now(handle)
+        assert calls == {0: 1, 1: 1}
+        assert worker._free_domain_without_active_uses(handle) is True
+        assert calls == {0: 1, 1: 1}
+
+        worker_close = Worker(level=3, num_sub_workers=0)
+        worker_close._config = {"platform": "a5"}
+        worker_close._worker = cast(Any, FakeControlWorker())
+        handle_close = worker_mod.CommDomainHandle(
+            name="marker-fail-close",
+            workers=(0, 1),
+            contexts={},
+            allocation_id=8,
+            _domain_size=2,
+            _domain_ranks={0: 0, 1: 1},
+            _release_fn=lambda _released: None,
+        )
+        worker_close._live_domains["marker-fail-close"] = handle_close
+        worker_close._release_all_live_domains()
+        assert handle_close.freed is True
+        assert "marker-fail-close" not in worker_close._live_domains
+        assert worker_close._ordered_cleanup_error is None
+        assert worker_close._cleanup_journal.drive_kinds({"domain-retirement"}) is None
+        marker_err = worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"})
+        assert isinstance(marker_err, worker_mod._DomainReleaseMarkerCleanupError)
+        assert worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"}) is None
+        assert calls == {0: 2, 1: 2}
+
+    def test_domain_release_mixed_marker_cleanup_and_unconfirmed_or_missing_reply_stays_unfreed(self):
+        for case in ("unconfirmed", "missing_reply"):
+            worker = Worker(level=3, num_sub_workers=0)
+            worker._config = {"platform": "a5"}
+            calls: dict[int, int] = {0: 0, 1: 0}
+
+            class FakeMixedControlWorker:
+                def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                    calls[chip_idx] += 1
+                    if chip_idx == 1:
+                        if case == "missing_reply":
+                            raise RuntimeError("child process exited before writing release status")
+                        shm = SharedMemory(name=req_name)
+                        try:
+                            assert shm.buf is not None
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_UNCONFIRMED,
+                            )
+                        finally:
+                            shm.close()
+                        raise RuntimeError("communication resource reclamation is unconfirmed")
+                    shm = SharedMemory(name=req_name)
+                    try:
+                        assert shm.buf is not None
+                        struct.pack_into(
+                            "<I",
+                            shm.buf,
+                            worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                            worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
+                        )
+                    finally:
+                        shm.close()
+                    raise CommMarkerCleanupError("marker cleanup failed with code -9")
+
+            worker._worker = cast(Any, FakeMixedControlWorker())
+            handle = worker_mod.CommDomainHandle(
+                name=f"mixed-{case}",
+                workers=(0, 1),
+                contexts={},
+                allocation_id=9,
+                _domain_size=2,
+                _domain_ranks={0: 0, 1: 1},
+                _release_fn=lambda _released: None,
+            )
+            worker._live_domains[handle.name] = handle
+
+            with pytest.raises(RuntimeError) as caught:
+                worker._free_domain_without_active_uses(handle)
+            assert not isinstance(caught.value, worker_mod._DomainReleaseMarkerCleanupError)
+            assert handle.freed is False
+            assert worker._ordered_cleanup_error is not None
+            err = worker._cleanup_journal.drive_kinds({"domain-retirement"})
+            assert isinstance(err, RuntimeError) and "window reclamation is unconfirmed" in str(err)
+            assert calls == {0: 1, 1: 1}
+
+            with pytest.raises(RuntimeError):
+                worker._release_domain_now(handle)
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
+
+    def test_domain_release_child_exit_before_control_done_preserves_error_and_never_replays(self):
+        for case in ("exit_before_status", "exit_after_status_before_control_done"):
+            worker = Worker(level=3, num_sub_workers=0)
+            worker._config = {"platform": "a5"}
+            calls: dict[int, int] = {0: 0, 1: 0}
+
+            class FakeExitingControlWorker:
+                def control_release_domain(self, chip_idx: int, req_name: str) -> None:
+                    calls[chip_idx] += 1
+                    shm = SharedMemory(name=req_name)
+                    try:
+                        assert shm.buf is not None
+                        if chip_idx == 1:
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED,
+                            )
+                            return
+                        if case == "exit_after_status_before_control_done":
+                            struct.pack_into(
+                                "<I",
+                                shm.buf,
+                                worker_mod._DOMAIN_RELEASE_STATUS_OFFSET,
+                                worker_mod._DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED,
+                            )
+                    finally:
+                        shm.close()
+                    raise RuntimeError("control_release_domain: child process exited before CONTROL_DONE")
+
+            worker._worker = cast(Any, FakeExitingControlWorker())
+            handle = worker_mod.CommDomainHandle(
+                name=f"exit-{case}",
+                workers=(0, 1),
+                contexts={},
+                allocation_id=10,
+                _domain_size=2,
+                _domain_ranks={0: 0, 1: 1},
+                _release_fn=lambda _released: None,
+            )
+            worker._live_domains[handle.name] = handle
+
+            with pytest.raises(RuntimeError, match="child process exited before CONTROL_DONE") as caught:
+                worker._free_domain_without_active_uses(handle)
+            assert not isinstance(caught.value, worker_mod._DomainReleaseMarkerCleanupError)
+            assert handle.freed is False
+            assert worker._ordered_cleanup_error is not None
+            err = worker._cleanup_journal.drive_kinds({"domain-retirement"})
+            assert isinstance(err, RuntimeError) and "window reclamation is unconfirmed" in str(err)
+            assert calls == {0: 1, 1: 1}
+
+            with pytest.raises(RuntimeError, match="child process exited before CONTROL_DONE"):
+                worker._release_domain_now(handle)
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
+
+            # Closing live domains must also observe the cached error without replaying physical release.
+            worker._live_domains[handle.name] = handle
+            worker._release_all_live_domains()
+            assert calls == {0: 1, 1: 1}
+            assert handle.freed is False
 
     def test_allocate_domain_outside_graph_construction_is_rejected(self):
         worker = Worker(level=3, num_sub_workers=0)
@@ -9583,7 +9942,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     try:
         frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = digest
         struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-        cfg_values = [0] * (6 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
+        cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
         cfg_values[1] = 4  # enable_chip_swimlane
         worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, str(tmp_path).encode())
         worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, 0, 0, 11)

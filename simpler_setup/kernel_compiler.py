@@ -99,19 +99,6 @@ def _executable_cache_identity(executable: str) -> dict[str, object]:
         return {"name": os.path.basename(executable), "error": type(error).__name__}
 
 
-def _cmake_bool_env_enabled(name: str, default: bool = False) -> bool:
-    """Interpret a CMake-style boolean env var (ON/OFF/1/0/TRUE/FALSE/YES/NO)."""
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    normalized = value.strip().upper()
-    if normalized in {"1", "ON", "TRUE", "YES", "Y"}:
-        return True
-    if normalized in {"0", "OFF", "FALSE", "NO", "N"}:
-        return False
-    return default
-
-
 @cache
 def _ascend_incore_include_dirs(ascend_home: str) -> tuple[str, ...]:
     """Find CANN header roots once per toolchain installation in this process."""
@@ -339,6 +326,8 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
+        a2a3 and a5, including their simulators, also receive
+        ``src/<arch>/platform/include``.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
@@ -346,17 +335,14 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a5", "a5sim"):
-            include_dirs.extend(
-                [str(self.platform_dir / "include"), str(self.platform_dir.parent / "runtime" / "common")]
-            )
+        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
+            arch = self.platform.removesuffix("sim")
+            include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
-        """Feature macros forwarded to incore compiles for the RDMA overlay."""
-        if self.platform in ("a2a3", "a5") and _cmake_bool_env_enabled(
-            "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", default=False
-        ):
+        """PTO-ISA RDMA capability and backend for each onboard architecture."""
+        if self.platform in ("a2a3", "a5"):
             backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
             return ["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"]
         return []

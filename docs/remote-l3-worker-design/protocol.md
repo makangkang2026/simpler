@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 5
+  version = 6
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
@@ -69,24 +69,29 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-`CallConfigWire v2` encodes the current `CallConfig` fields explicitly (v1
-carried a leading `block_dim: int32`, dropped when a run became
-whole-device):
+SLR3 v6 encodes the following `CallConfigWire` fields in order.
+Every TASK carries both the L0 switch and the per-physical-subcore ring size.
+A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
 
 ```text
 aicpu_thread_num: int32
 enable_chip_swimlane: int32
+enable_core_swimlane: int32
 enable_dump_args: int32
 enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
+core_swimlane_ring_size_mib: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
-checks. The local fork/shm mailbox continues to memcpy the packed `CallConfig`
-POD because it is same-binary IPC, not the cross-host protocol.
+checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
+Mailbox task protocol v8 stores `enable_core_swimlane` at byte offset 8 and
+`core_swimlane_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
+24 to 32 and shifts `output_prefix` by eight bytes. The v7 and v8 mailbox
+layouts are incompatible.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -130,7 +135,7 @@ frames.
 
 ```text
 callable_hash_digest: uint8[32]
-config: CallConfigWire v1
+config: CallConfigWire
 args: RemoteTaskArgsWire
 ```
 
@@ -141,8 +146,22 @@ bindings, and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
-`TaskArgs` tags; tags are Orchestrator input, not the remote L3 wire contract.
-A TASK frame always resolves `callable_hash_digest` in the remote TASK
+`TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
+`HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
+inner orchestration.
+A same-host Direct MPI CPU SubWorker uses the standard TASK payload with inline
+Host staging. The parent Scheduler copies readable views at dispatch, once
+their dependencies are ready. Views of the same backing share one staged byte
+range and keep their byte offsets. On success, the completion carries writable
+views back to the parent, which applies them before releasing dependent tasks.
+A failed task returns an error without Host writes. The staged arena and the
+writeback payload each have a 1 MiB per-task limit. The arena counts each
+backing through its highest referenced byte.
+The ordered MPI_SUB_CONTROL command carries the Python callable registration or
+unregistration before dispatch. CPU ranks are deployed with their direct
+parent and do not carry devices or participate in Fabric domains.
+
+A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
 its private orchestration callable slot, materializes the remote arguments, and
 then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses
@@ -155,7 +174,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v5 contains:
+`RemoteTaskArgsWire` in SLR3 v6 contains:
 
 ```text
 tensor_count: uint32
@@ -267,8 +286,12 @@ Rules:
   inside `inline_payload_bytes_len`, and `inline_payload_len` must equal
   `nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
-  `flags=1` (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
-  completion. Direct MPI sets this flag for staged `OUT` and `INOUT` arguments.
+  Bit 0 (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
+  completion. Direct MPI sets this bit for writable staged arguments.
+  For staged Host arguments on a nested Direct MPI L3 route, bit 1 indicates
+  that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
+  `TensorArgType`. The receiving L3 advertises this support in HELLO and
+  restores both values before invoking its orchestration.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.

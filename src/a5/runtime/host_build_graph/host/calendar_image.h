@@ -35,7 +35,7 @@ struct RangeCalendarInput {
 };
 
 struct RangeCalendarImage {
-    enum class WaitKind { COMPLETION, BARRIER_DEFER, PHASE_END, MATERIALIZED, FANIN, FUSED_FANIN, FUSED_PRODUCER };
+    enum class WaitKind { COMPLETION, BARRIER_DEFER, FANIN, FUSED_FANIN, FUSED_PRODUCER };
 
     struct WaitPatch {
         uint32_t offset;
@@ -47,25 +47,15 @@ struct RangeCalendarImage {
     struct DispatchPatch {
         uint32_t offset;
         uint32_t global_task;
-        int32_t shell;
+        bool graph_body;
         uint32_t role;
+        uint32_t replica_stride;
     };
 
     struct ExtraPatch {
         uint32_t offset;
         uint32_t global_task;
-        int32_t shell;
-    };
-
-    struct PhaseEnd {
-        uint32_t task{UINT32_MAX};
-        uint32_t slot{UINT32_MAX};
-        uint32_t contributors{0};
-    };
-
-    struct RangeTail {
-        uint32_t range;
-        uint32_t phase;
+        bool graph_body;
     };
 
     struct FusedFanin {
@@ -80,23 +70,13 @@ struct RangeCalendarImage {
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
     std::vector<ExtraPatch> extras;
-    std::vector<PhaseEnd> phase_ends;
-    std::vector<RangeTail> tails;
     std::vector<uint32_t> sample_offsets;
-    std::vector<uint32_t> graph_shells;
     std::vector<FusedFanin> fused_fanins;
-    uint32_t peer_endpoints_offset{0};
-    uint32_t peer_fanouts_offset{0};
-    uint32_t peer_single_waits{0};
-    uint32_t peer_double_waits{0};
-    uint32_t peer_spmd_edges{0};
-    uint32_t peer_spmd_wait_rows{0};
     std::vector<bool> barrier_only_completion;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
     CalendarCompletionPlan completion;
     std::array<uint64_t, 3> sync_widths{};
-    uint32_t phase_slot_count{0};
     uint32_t fanin_slot_count{0};
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
@@ -141,13 +121,11 @@ private:
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
-    bool enable_peer_hints = true
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
 );
 
 bool bind_range_calendar(
-    RangeCalendarImage &image, uint64_t base, const PercounterLayout &layout, void *host,
-    const std::vector<uint64_t> &notifications
+    RangeCalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications
 );
 
 CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task);

@@ -26,6 +26,7 @@ from tests.ut.py.hardware.test_kernel_mode_c_api import (
     _CallerContexts,
     _load,
     _native_run_storage,
+    _require_assertions_enabled,
     _reset_caller_device,
 )
 
@@ -182,6 +183,7 @@ def _run(arch, device, scenario):
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     assert lib.rtSetDevice(device) == 0
     contexts = _CallerContexts(lib, device)
+    contexts.open_alternate()
     ctx, caller = lib.create_device_context(), ctypes.c_void_p()
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
@@ -257,4 +259,5 @@ def test_tmr_raw_replay_uses_common_prepared_resources(arch, scenario, request):
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(sys.argv[1], int(sys.argv[2]), sys.argv[3])

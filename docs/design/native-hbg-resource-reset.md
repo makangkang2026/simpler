@@ -40,8 +40,10 @@ native completion. Header/admission rejection retains the gate's callback-zero
 cancellation owner. These rendezvous are per invocation, and reuse requires all
 previous native callbacks to have retired.
 
-A5 restores the complete prepared HBG image to the shared writable arena and
-carries zero image references. Each replay on either platform starts from the
+A5 restores the mutable task prefix to the shared arena. The Calendar tables
+and run epoch are staged in the scheduler state as ordered prerequisites; AICPU
+assembles the executable lane calendars before START. The initializer holds
+the packet until all callbacks finish using it. Each replay on either platform starts from the
 snapshot recorded for that launch. RTS storage must remain valid through all
 AICPU and AICore consumers; captured models retain it for subsequent replays.
 

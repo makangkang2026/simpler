@@ -151,11 +151,9 @@ extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, a
     *capability = unsupported_host_udma ? ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED : ACL_RT_HOST_MEM_MAP_SUPPORTED;
     return ACL_SUCCESS;
 }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 // The fixture supplies its RoCE IP via PTO_ROCE_LOCAL_IP. Model an absent
 // virtual topology without loading the host management driver.
 extern "C" int GetRoceIpFromXml(int, char *, size_t) { return -1; }
-#endif
 
 extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
@@ -372,6 +370,11 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
             marker << "1";
             assert(marker.good());
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
         uint64_t base = 0;
         size_t size = 0;
         const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, mask, &ctx, &base, &size);
@@ -465,9 +468,7 @@ static void test_cleanup_failure(const std::string &scenario) {
             const auto &alloc = *h->domain_allocations.at(1);
             assert(alloc.cleanup_failed);
             if (engine == 1) assert(alloc.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
             else assert(alloc.rdma_workspace_addr == workspace);
-#endif
         }
     }
     const auto retained_mappings = mappings.size();
@@ -512,9 +513,7 @@ static void test_init_rollback_failure(const std::string &scenario) {
     else {
         const auto &allocation = *h->domain_allocations.at(1);
         if (engine == 1) assert(allocation.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         else assert(allocation.rdma_workspace_addr == workspace);
-#endif
     }
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED);
@@ -538,7 +537,6 @@ static void test_init_partial_failure(const std::string &scenario) {
     size_t size = 0;
 
     if (scenario == "init_rdma_dbcos_fail") {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         // Init succeeds; the dbCos device-to-host read fails.
         fail_dbcos_read = true;
         fail_rollback_free = true;
@@ -554,9 +552,6 @@ static void test_init_partial_failure(const std::string &scenario) {
         assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
         assert(live[2] == 0 && rollback_free_attempts == 1);
         assert(mappings.count(allocation.rdma_workspace_addr) == 1);
-#else
-        assert(false);
-#endif
     } else {
         assert(scenario == "init_urma_alloc_fail");
         // Device allocation succeeds; the host manager allocation fails.
@@ -678,6 +673,12 @@ static void test_host_domain(const std::string &scenario) {
         assert(subcomm_creates == 1 && ctx != 0 && base != 0);
         const auto release = domain_barrier_tag(2, "release");
         assert(file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, release, 0)));
+        const auto release_vote = domain_barrier_tag(2, "release_vote_0");
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, release_vote, 0), "R"
+            )
+        );
         assert(comm_release_domain_windows(peer.get(), 2, 2, 1) == 0);
         assert(peer->domain_allocations.empty() && mappings.empty() && registered_hosts.empty());
         std::filesystem::remove_all(folder);
@@ -690,6 +691,11 @@ static void test_host_domain(const std::string &scenario) {
             std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, phase), 1));
             marker << "1";
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, "release_vote_0"), 1), "R"
+            )
+        );
         assert(comm_alloc_domain_windows(h.get(), 0, ranks, 2, 0, 4096, 2, &device_context, &base, &size) == 0);
         base = size = 0;
         assert(live[1] == 1);
@@ -813,6 +819,11 @@ static void test_host_domain(const std::string &scenario) {
         std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, phase), 1));
         marker << "1";
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "release_vote_0"), 1), "R"
+        )
+    );
     if (fail_host_unregister) {
         assert(file_marker_handshake::publish_failure(file_marker_handshake::failure_path(h->rootinfo_path, 1)));
         if (destroy) {
@@ -821,6 +832,11 @@ static void test_host_domain(const std::string &scenario) {
                     file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, tag, 1))
                 );
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+                )
+            );
         }
         const int cleanup_rc = destroy ? comm_destroy(h.get()) :
                                abort   ? comm_abort_domain_windows(h.get(), 1, 2, 0) :
@@ -904,6 +920,11 @@ static void test_host_mte_domain(const std::string &scenario) {
                     barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, phase), 1)
                 )
             );
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
     };
     auto allocate = [&](uint64_t id, uint64_t &context) {
         prepare_peer(id);
@@ -1062,10 +1083,8 @@ static void test_barrier_completion(const std::string &scenario) {
 }
 
 int main(int argc, char **argv) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     setenv("PTO_ROCE_ROOTINFO", "/dev/null", 1);
     assert(dlsym(RTLD_DEFAULT, "GetRoceIpFromXml") == reinterpret_cast<void *>(&GetRoceIpFromXml));
-#endif
 #ifdef SIMPLER_TEST_CCU_BACKEND
     assert(argc == 3);
     if (std::string(argv[2]).find("retry_") == 0) {
@@ -1133,6 +1152,12 @@ int main(int argc, char **argv) {
                 marker << "1";
                 assert(marker.good());
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1),
+                    "R"
+                )
+            );
         }
         uint64_t base = 0;
         size_t size = 0;
@@ -1297,7 +1322,7 @@ int main(int argc, char **argv) {
         fail_context_upload = false;
         release(second);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    {
         uint64_t second = 0, second_ctx = 0;
         assert(allocate(4, first, first_ctx) == 0);
         assert(allocate(1, second, second_ctx) == 0);
@@ -1356,7 +1381,7 @@ int main(int argc, char **argv) {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(2, held, held_ctx) == 0);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(4, held, held_ctx) == 0);
     }
@@ -1367,6 +1392,11 @@ int main(int argc, char **argv) {
             )
         );
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            file_marker_handshake::marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+        )
+    );
     assert(comm_destroy(h) == 0);
     assert(live[0] == 0 && live[1] == 0 && live[2] == 0);
     assert(mappings.empty() && physical_handles == 0);

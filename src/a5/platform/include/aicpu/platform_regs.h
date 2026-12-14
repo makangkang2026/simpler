@@ -59,6 +59,9 @@ void set_platform_regs(uint64_t regs);
  */
 uint64_t get_platform_regs();
 
+// Cluster ordinal across dies for the backend's reported core ID, or UINT32_MAX for an invalid ID.
+uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t launch_clusters);
+
 #ifdef __cplusplus
 }
 #endif
@@ -152,7 +155,6 @@ struct AicoreExitTarget {
     uint64_t reg_addr;
     AicoreTeardownControl *teardown;
     bool uses_dispatch_register{true};  // False when EXIT was broadcast through SoC SRAM.
-    bool retain_until_all_ack{false};   // A peer can still write this core until its own EXIT ACK.
 };
 
 // Enable exit signalling without releasing a core into normal initialization.
@@ -168,7 +170,6 @@ void platform_open_aicore_exit_window(uint64_t reg_addr);
 // values against one shared deadline. Close/read back every acknowledged
 // window, drain the closes, then release only those cores. An unacknowledged
 // core is neither closed nor released; it remains owned by host recovery.
-// For a target retained by peer writers, a partial group ACK also holds its return gate.
 // ACK arriving after return does not run another close/release pass. A failed
 // group remains retained until device-owner recovery proves it safe to retire;
 // repeating a kernel or publishing another request is not that proof.

@@ -12,7 +12,7 @@
  * The AICPU's part in a percounter run.
  *
  * AICPU publishes the topology, resets the SoC SRAM counters, releases the AICores and
- * watches logical sinks. The assisting threads bind the Graph bodies.
+ * watches run completion.
  *
  * Header-only because aicpu_executor.cpp is included by name into a unit test.
  */
@@ -34,7 +34,6 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/shared_memory.h"
 #include "graph_prepare.h"
-#include "peer_fanout.h"
 #include "runtime.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "scheduler/wire_types.h"
@@ -74,42 +73,6 @@ inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &c
         *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
 }
 
-// Before START, these logical entries are private to the binder. Discovery
-// already rejected duplicate physical windows. Only subscribed workers need
-// their actual low DMB word sampled for this launch.
-inline bool percounter_bind_peer_endpoints(
-    CalendarRangeHeader &calendar, uint64_t bytes, int32_t aic_count, AicoreLifecycle &lifecycle
-) {
-    const uint32_t offset = calendar.peer_endpoints_offset;
-    if (offset == 0) return calendar.peer_fanouts_offset == 0;
-    const uint32_t workers = calendar.worker_count;
-    if (workers != static_cast<uint32_t>(lifecycle.core_count()) || offset < sizeof(calendar) ||
-        offset % alignof(CalendarPeerEndpoint) != 0 || offset > bytes ||
-        workers > (bytes - offset) / sizeof(CalendarPeerEndpoint))
-        return false;
-    auto *endpoints = reinterpret_cast<CalendarPeerEndpoint *>(reinterpret_cast<uint8_t *>(&calendar) + offset);
-    const size_t table_bytes = workers * sizeof(*endpoints);
-    cache_invalidate_range(endpoints, table_bytes);
-    rmb();
-    for (uint32_t worker = 0; worker < workers; ++worker) {
-        auto &endpoint = endpoints[worker];
-        if (endpoint.input_count == 0) continue;
-        const auto expected_type = worker < static_cast<uint32_t>(aic_count) ? CoreType::AIC : CoreType::AIV;
-        const bool spmd = endpoint.input_count == CALENDAR_PEER_SPMD_ENDPOINT;
-        if ((!spmd && endpoint.input_count > 2) || !lifecycle.core_reported(worker) ||
-            lifecycle.core_type(worker) != expected_type)
-            return false;
-        auto *cell = get_reg_ptr(lifecycle.core_reg_base(worker), RegId::DATA_MAIN_BASE);
-        endpoint.address = reinterpret_cast<uint64_t>(cell);
-        const uint32_t initial = reg_load_acquire(cell);
-        endpoint.token_base = spmd ? initial : ((initial ^ 2U) & 2U);
-    }
-    cache_flush_range(endpoints, table_bytes);
-    if (!percounter_bind_peer_fanouts(calendar, bytes, endpoints)) return false;
-    lifecycle.retain_peer_dmb_group();
-    return true;
-}
-
 /**
  * Publish the discovered topology into the control block. Leader only, after
  * every thread has handshaken its slice.
@@ -123,12 +86,24 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     PercounterControl *control = percounter_control(runtime);
     if (control == nullptr || runtime->dev.host_total_tasks < 0) return -1;
 
+    static_assert(CALENDAR_DISPATCH_REPLICAS == 2 * PLATFORM_NUM_DIES);
+    const uint32_t clusters = lifecycle.core_count() / PLATFORM_CORES_PER_BLOCKDIM;
+    uint8_t worker_clusters[PLATFORM_MAX_CORES]{};
+    uint32_t active[PLATFORM_NUM_DIES]{};
     int32_t aic_count = 0;
     int32_t aiv_count = 0;
     for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
         // A silent core's slot is zero-initialized, so its type reads as AIC.
         // Counting it would make an incomplete cluster look like a whole one.
         if (!lifecycle.core_reported(i)) continue;
+        const uint32_t physical = lifecycle.physical_core_id(i);
+        const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);
+        if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
+            LOG_ERROR("A5 HBG calendar: worker %d reported invalid physical core %u", i, physical);
+            return -1;
+        }
+        worker_clusters[i] = static_cast<uint8_t>(cluster);
+        active[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
         if (lifecycle.core_type(i) == CoreType::AIC) {
             ++aic_count;
         } else if (lifecycle.core_type(i) == CoreType::AIV) {
@@ -149,28 +124,57 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         LOG_ERROR("A5 HBG calendar: sync_start width exceeds the reported topology");
         return -1;
     }
+    // Bisect the actual cluster mask on each die. Fused-off clusters do not consume a reader position.
+    uint32_t upper[PLATFORM_NUM_DIES]{};
+    for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die) {
+        upper[die] = active[die];
+        for (int n = (__builtin_popcount(active[die]) + 1) / 2; n > 0; --n)
+            upper[die] &= upper[die] - 1;
+    }
+    for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
+        if (!lifecycle.core_reported(i)) continue;
+        const uint32_t cluster = worker_clusters[i];
+        const uint32_t die = cluster / PLATFORM_AICORE_PER_DIE;
+        control->dispatch_replica_by_worker[i] = 2 * die + ((upper[die] >> (cluster % PLATFORM_AICORE_PER_DIE)) & 1U);
+    }
+    LOG_DEBUG(
+        "calendar dispatch reader masks (die 0, die 1): %x/%x, %x/%x", active[0] ^ upper[0], upper[0],
+        active[1] ^ upper[1], upper[1]
+    );
     control->cluster_count = static_cast<uint64_t>(aic_count);
     control->aiv_per_cluster = static_cast<uint64_t>(PLATFORM_AIV_CORES_PER_BLOCKDIM);
     // Publish the configured timeout for AICPU supervision and bounded lane startup waits.
     control->scheduler_timeout_cycles = scheduler_timeout_cycles;
     cache_flush_range(control, sizeof(*control));
-    percounter_graph_prepare_init(control);
     const uint64_t offset = control->calendar_offset;
     if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||
         sizeof(CalendarRangeHeader) > control->image_bytes - offset)
         return -1;
     auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
-    if (calendar->barrier_count != 0) {
-        if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM) {
+    if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM ||
+        !validate_calendar_assembly(control, *calendar) ||
+        !calendar_span<uint64_t>(calendar->notify_slots_offset, calendar->notify_slots_count, calendar->source_bytes)) {
+        LOG_ERROR("A5 HBG calendar: invalid execution image or worker topology");
+        return -1;
+    }
+    if (calendar->progress_notify != 0 &&
+        (calendar->notify_slots_count == 0 ||
+         percounter_calendar_slots(*calendar)[calendar->notify_slots_count - 1] != calendar->progress_notify)) {
+        LOG_ERROR("A5 HBG calendar: invalid run completion notification");
+        return -1;
+    }
+    if (calendar->barrier_count != 0 || calendar->boundary_count != 0) {
+        if (calendar->worker_count != static_cast<uint32_t>(lifecycle.core_count())) {
             LOG_ERROR("A5 HBG calendar: completion barrier group differs from the launch topology");
             return -1;
         }
         const uint64_t calendar_bytes = control->image_bytes - offset;
         const uint64_t barrier_offset = calendar->barrier_kinds_offset;
         const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
-        if (barrier_offset < sizeof(*calendar) || barrier_offset % alignof(CalendarBarrierKind) != 0 ||
-            barrier_offset > calendar_bytes || barrier_bytes > calendar_bytes - barrier_offset) {
+        if (calendar->barrier_count != 0 &&
+            (barrier_offset < sizeof(*calendar) || barrier_offset % alignof(CalendarBarrierKind) != 0 ||
+             barrier_offset > calendar_bytes || barrier_bytes > calendar_bytes - barrier_offset)) {
             LOG_ERROR("A5 HBG calendar: invalid completion barrier table");
             return -1;
         }
@@ -193,10 +197,6 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
             }
         }
     }
-    if (!percounter_bind_peer_endpoints(*calendar, control->image_bytes - offset, aic_count, lifecycle)) {
-        LOG_ERROR("A5 percounter: invalid peer DMB endpoint table");
-        return -1;
-    }
     percounter_reset_calendar_notifications(*calendar);
     wmb();
     LOG_INFO("A5 HBG calendar: topology %d clusters x %d AIV", aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM);
@@ -207,14 +207,11 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
 inline PercounterAicpuTiming *percounter_aicpu_timing(PercounterControl *control, int32_t thread_idx) {
     if (control == nullptr || thread_idx < 0 || thread_idx >= PLATFORM_MAX_AICPU_THREADS) return nullptr;
     const uint64_t offset = control->aicpu_profile_offset;
-    if (offset == 0 || offset > control->image_bytes || offset % alignof(PercounterAicpuTiming) != 0 ||
-        control->image_bytes - offset < PLATFORM_MAX_AICPU_THREADS * sizeof(PercounterAicpuTiming))
+    const uint64_t bytes = control->profiling_bytes;
+    if (control->profiling_address == 0 || offset > bytes || offset % alignof(PercounterAicpuTiming) != 0 ||
+        bytes - offset < PLATFORM_MAX_AICPU_THREADS * sizeof(PercounterAicpuTiming))
         return nullptr;
-    return percounter_region<PercounterAicpuTiming>(control, control->aicpu_profile_offset) + thread_idx;
-}
-
-inline void percounter_assist(Runtime *runtime, int32_t thread_idx) {
-    percounter_prepare_graphs(runtime, percounter_control(runtime), thread_idx);
+    return reinterpret_cast<PercounterAicpuTiming *>(control->profiling_address + offset) + thread_idx;
 }
 
 inline bool percounter_task_published(const PercounterCounter &counter) {
@@ -253,7 +250,11 @@ inline int32_t percounter_settle_run_error(Runtime *runtime) {
     if (control == nullptr) return 0;
     cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
     uint64_t error = control->lane_error;
-    if (error == 0) error = percounter_graph_prepare_error(control, false);
+    if (error == 0 && control->graph_invocation_count != 0 &&
+        calendar_span<PercounterGraphPrepare>(control->graph_prepare_offset, 1, control->image_bytes)) {
+        const auto *progress = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+        error = __atomic_load_n(&progress->error, __ATOMIC_ACQUIRE);
+    }
     if (error == 0) return 0;
     LOG_ERROR("A5 HBG calendar: run error %" PRIu64 " settled at the terminal", error);
     (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
@@ -262,8 +263,7 @@ inline int32_t percounter_settle_run_error(Runtime *runtime) {
 
 /**
  * Wait until the top-level sinks and deferred completions settle, an error
- * arrives, or progress stalls. A sink covers its producers, and a Graph shell
- * covers its body's sinks. The terminal collects errors after retirement.
+ * arrives, or progress stalls. Graph runs publish one credit per boundary and lane.
  */
 template <typename ServiceArgsDump>
 inline int32_t percounter_supervise(
@@ -276,21 +276,23 @@ inline int32_t percounter_supervise(
         return -1;
     }
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    const uint64_t start_cycles = get_sys_cnt_aicpu();
 
     cache_invalidate_range(control, sizeof(*control));
-    if (aicpu_thread_count <= 1) percounter_prepare_graphs(runtime, control, thread_idx);
     auto *timing = percounter_aicpu_timing(control, thread_idx);
     if (timing != nullptr) timing->observe_start_cycles = get_sys_cnt_aicpu();
-    const uint64_t sink_count = control->sink_count;
+    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
+    cache_invalidate_range(calendar, sizeof(*calendar));
+    const uint64_t progress_notify = calendar->progress_notify;
+    const uint64_t completion_target =
+        progress_notify == 0 ? control->sink_count : uint64_t{calendar->boundary_count} + calendar->worker_count;
     const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
     // Host-built and immutable for the run, but this line can still hold what
     // the previous run left at the same address.
-    cache_invalidate_range(sinks, static_cast<size_t>(sink_count) * sizeof(uint64_t));
     const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    cache_invalidate_range(counters, static_cast<size_t>(control->table_task_count) * sizeof(*counters));
-    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
-    cache_invalidate_range(calendar, sizeof(*calendar));
+    if (progress_notify == 0) {
+        cache_invalidate_range(sinks, completion_target * sizeof(*sinks));
+        cache_invalidate_range(counters, control->table_task_count * sizeof(*counters));
+    }
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));
     // Published sink counters stay satisfied for the rest of the run.
     uint64_t resolved = 0;
@@ -309,9 +311,13 @@ inline int32_t percounter_supervise(
     uint64_t registered = 0;
     uint64_t settled = 0;
     while (true) {
-        while (resolved < sink_count && percounter_task_published(counters[sinks[resolved]]))
-            ++resolved;
-        const bool sinks_done = resolved >= sink_count;
+        if (progress_notify != 0) {
+            resolved = percounter_read_slot(progress_notify) & CALENDAR_COUNT_MASK;
+        } else {
+            while (resolved < completion_target && percounter_task_published(counters[sinks[resolved]]))
+                ++resolved;
+        }
+        const bool sinks_done = resolved >= completion_target;
         // The final sink publication follows every registration allocation.
         if (sinks_done || error_poll_count == 63) {
             cache_invalidate_range(&control->async_registered, 2 * sizeof(uint64_t));
@@ -343,13 +349,11 @@ inline int32_t percounter_supervise(
                     control->lane_error_claim == 2 ? static_cast<int64_t>(control->lane_error_task) - 1 : -1;
                 LOG_ERROR(
                     "A5 HBG calendar: lane reported error %" PRIu64 "; task=%" PRId64 " detail=%" PRIu64 "; %" PRIu64
-                    " of %" PRIu64 " sinks complete",
-                    error, task, control->lane_error_detail, resolved, sink_count
+                    " of %" PRIu64 " completion credits observed",
+                    error, task, control->lane_error_detail, resolved, completion_target
                 );
                 break;
             }
-            error = percounter_graph_prepare_error(control);
-            if (error != 0) break;
         }
         if (scheduler_watchdog_expired(last_progress_cycles, now, scan_cycles)) {
             const uint64_t current = percounter_progress_fingerprint(*calendar);
@@ -363,18 +367,15 @@ inline int32_t percounter_supervise(
                 // Two scans a half-budget apart saw the same component state.
                 error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
                 LOG_ERROR(
-                    "A5 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " sinks complete, %" PRIu64
+                    "A5 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " completion credits observed, %" PRIu64
                     " deferred completions outstanding",
-                    resolved, sink_count, outstanding
+                    resolved, completion_target, outstanding
                 );
                 break;
             }
         }
         SPIN_WAIT_HINT();
     }
-    // An assistant still preparing a failed run stops at its next slice.
-    percounter_graph_prepare_stop(control, error);
-    percounter_graph_prepare_report(control, start_cycles);
     if (timing != nullptr) {
         timing->observe_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));

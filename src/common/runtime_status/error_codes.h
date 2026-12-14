@@ -79,6 +79,12 @@ enum {
     SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
     /* Host register/unregister succeeded, but restoring the caller context failed. */
     SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED = PTO_RUNTIME_ERR_BASE - 9,
+    /* A requested Core Swimlane capture could not be published after device retirement. */
+    SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION = PTO_RUNTIME_ERR_BASE - 10,
+    /* Ordinary execution continued after a recoverable Core Swimlane setup failure. */
+    SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION = PTO_RUNTIME_ERR_BASE - 11,
+    /* The Run has no valid URMA retirement proof. Queue and operand ownership stays unresolved. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED = PTO_RUNTIME_ERR_BASE - 12,
 };
 
 /**
@@ -97,6 +103,11 @@ enum {
 enum {
     SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL = PTO_RUNTIME_ERR_BASE - 5,
 };
+
+static inline int is_core_swimlane_capture_error(int rc) {
+    return rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ||
+           rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION;
+}
 
 /** Return values from simpler_poll_run(). */
 enum {

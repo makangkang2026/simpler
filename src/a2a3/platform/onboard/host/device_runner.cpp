@@ -369,6 +369,10 @@ int DeviceRunner::prepare_execution(
     std::unique_ptr<PreparedExecution> *prepared
 ) {
     if (prepared == nullptr || *prepared != nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (config.enable_core_swimlane != 0) {
+        LOG_ERROR("Core Swimlane hardware capture requires onboard A5");
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    }
     auto execution = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
     execution->scheduler_runtime_mode = last_scheduler_runtime_mode();
     // Resolved from this run's own CallConfig rather than read off the runner:

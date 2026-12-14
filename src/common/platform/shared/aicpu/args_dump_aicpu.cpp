@@ -32,6 +32,7 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
+#include "tensor_geometry.h"
 
 static_assert(CHIP_MAX_FUNC_ID <= UINT16_MAX, "function IDs must not collide with the args-dump unknown sentinel");
 
@@ -616,12 +617,11 @@ struct CircularArenaWriter {
     }
 };
 
-// PyTorch-style contiguous: strides[d] == prod(shapes[d+1..]) for all d.
 static inline bool dump_arg_is_contiguous(const ArgsDumpInfo &info) {
     if (info.ndims == 0) return true;
     uint64_t expected = 1;
     for (int32_t d = static_cast<int32_t>(info.ndims) - 1; d >= 0 && d < PLATFORM_DUMP_MAX_DIMS; --d) {
-        if (info.strides[d] != expected) return false;
+        if (!tensor_stride_is_contiguous(info.shapes[d], info.strides[d], expected)) return false;
         expected *= info.shapes[d];
     }
     return true;
@@ -650,6 +650,13 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
     g_dump_args_level = level;
 
     LOG_INFO("Initializing args dump for %d threads", num_dump_threads);
+
+    // The AICPU image may outlive a run and its host buffers.
+    for (int t = num_dump_threads; t < PLATFORM_MAX_AICPU_THREADS; ++t) {
+        s_dump_states[t] = nullptr;
+        s_current_dump_buf[t] = nullptr;
+        s_unsettled_record[t] = false;
+    }
 
     // Pop initial metadata buffer from free_queue for each thread
     for (int t = 0; t < num_dump_threads; t++) {

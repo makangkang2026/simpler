@@ -69,6 +69,7 @@ public:
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
     }
+    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
     int prepare_result(uint32_t slot = 0, uint64_t epoch = 1) {
         KernelArgsHelper args;
@@ -116,7 +117,7 @@ public:
     void allocate_callable() {
         void *allocation = mem_alloc_.alloc(64);
         ASSERT_NE(allocation, nullptr);
-        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), 64, 1};
+        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), allocation, 64, 1};
     }
     int callable_refcount() const { return chip_callable_buffers_.at(1).refcount; }
     void note_device_suspicion() { device_health_.note_own_device_fault(1); }

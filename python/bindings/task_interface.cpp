@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "arg_direction.h"
+#include "comm_teardown_error.h"
 #include "call_argument_snapshot.h"
 #include "callable.h"
 #include "callable_protocol.h"
@@ -2198,7 +2199,10 @@ NB_MODULE(_task_interface, m) {
 
     nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
+    nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
+    nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
+    nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
 
     // --- DataType enum ---
     nb::enum_<DataType>(m, "DataType")
@@ -3252,16 +3256,27 @@ NB_MODULE(_task_interface, m) {
         .def_static(
             "build",
             [](std::vector<ArgDirection> signature, nb::bytes binary) -> PyCoreCallable {
+                if (binary.size() > std::numeric_limits<uint32_t>::max())
+                    throw std::invalid_argument("CoreCallable binary exceeds wire size limit");
+                uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
+                if (!PyBytes_CheckExact(binary.ptr())) {
+                    const nb::object extracted_type =
+                        nb::module_::import_("simpler_setup.elf_parser").attr("ExtractedText");
+                    if (reinterpret_cast<PyObject *>(Py_TYPE(binary.ptr())) == extracted_type.ptr()) {
+                        binary_align = nb::cast<uint32_t>(nb::getattr(binary, "alignment"));
+                    }
+                }
                 auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
                 auto bin_size = static_cast<uint32_t>(binary.size());
                 auto buf = make_callable<CORE_MAX_TENSOR_ARGS>(
-                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size
+                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size, binary_align
                 );
                 return PyCoreCallable{std::move(buf)};
             },
             nb::arg("signature"), nb::arg("binary"),
-            "Build a CoreCallable from a signature list and binary bytes. The dump "
-            "maps signature entry i to payload slot i positionally."
+            "Build a CoreCallable from a signature list and binary bytes. Hardware kernels require the result of "
+            "extract_text_section(); simulator shared libraries use plain bytes. "
+            "The dump maps signature entry i to payload slot i positionally."
         )
 
         .def(
@@ -3288,6 +3303,14 @@ NB_MODULE(_task_interface, m) {
             "Size of the binary payload in bytes."
         )
 
+        .def_prop_ro(
+            "binary_align",
+            [](const PyCoreCallable &self) -> uint32_t {
+                return self.get().binary_align();
+            },
+            "Effective hardware code alignment in bytes, or 0 for input without extracted alignment."
+        )
+
         .def(
             "buffer_ptr",
             [](const PyCoreCallable &self) -> uint64_t {
@@ -3307,7 +3330,8 @@ NB_MODULE(_task_interface, m) {
         .def("__repr__", [](const PyCoreCallable &self) -> std::string {
             const auto &c = self.get();
             std::ostringstream os;
-            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size() << ")";
+            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size()
+               << ", binary_align=" << c.binary_align() << ")";
             return os.str();
         });
 
@@ -3383,6 +3407,15 @@ NB_MODULE(_task_interface, m) {
             "buffer_ptr() points to (size buffer_size()). Inverse of the "
             "serialisation used to ship a ChipCallable across the L4 "
             "cascade IPC channel."
+        )
+
+        .def(
+            "_with_calendar_pgo_disabled",
+            [](const PyChipCallable &self) {
+                auto copy = self;
+                reinterpret_cast<ChipCallable *>(copy.buffer_.data())->disable_calendar_pgo();
+                return copy;
+            }
         )
 
         .def(
@@ -3517,7 +3550,8 @@ NB_MODULE(_task_interface, m) {
             [](const PyChipCallable &self, int32_t i) -> uint32_t {
                 return self.get().child_offset(i);
             },
-            nb::arg("i"), "Return the byte offset of child i within storage (must be multiple of 64)."
+            nb::arg("i"),
+            "Return the byte offset of child i's CoreCallable object from the start of ChipCallable storage."
         )
 
         .def(
@@ -3671,6 +3705,26 @@ NB_MODULE(_task_interface, m) {
                 }
             }
         )
+        .def_prop_rw(
+            "enable_core_swimlane",
+            [](const CallConfig &c) {
+                return static_cast<bool>(c.enable_core_swimlane);
+            },
+            [](CallConfig &c, bool v) {
+                c.enable_core_swimlane = v ? 1 : 0;
+            }
+        )
+        .def_prop_rw(
+            "core_swimlane_ring_size_mib",
+            [](const CallConfig &c) {
+                return c.core_swimlane_ring_size_mib;
+            },
+            [](CallConfig &c, int32_t value) {
+                CallConfig::validate_core_swimlane_ring_size_mib(value);
+                c.core_swimlane_ring_size_mib = value;
+            },
+            "Core Swimlane ring size in MiB per physical subcore (0 leaves it unspecified)."
+        )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
         // selects), or the raw int. Reads back as the int, which is what the
@@ -3757,6 +3811,8 @@ NB_MODULE(_task_interface, m) {
             std::ostringstream os;
             os << "CallConfig(aicpu_thread_num=" << self.aicpu_thread_num
                << ", enable_chip_swimlane=" << self.enable_chip_swimlane
+               << ", enable_core_swimlane=" << (self.enable_core_swimlane ? "True" : "False")
+               << ", core_swimlane_ring_size_mib=" << self.core_swimlane_ring_size_mib
                << ", enable_dump_args=" << self.enable_dump_args << ", enable_pmu=" << self.enable_pmu
                << ", enable_dep_gen=" << (self.enable_dep_gen ? "True" : "False")
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
@@ -3875,12 +3931,12 @@ NB_MODULE(_task_interface, m) {
                std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
                bool manage_workspace, uint32_t requested_pipeline_depth,
-               std::optional<uint64_t> borrowed_context_generation) {
+               std::optional<uint64_t> borrowed_context_generation, bool disable_pgo) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
                     prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
                     sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    requested_pipeline_depth, borrowed_context_generation
+                    requested_pipeline_depth, borrowed_context_generation, disable_pgo
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
@@ -3888,6 +3944,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
             nb::arg("requested_pipeline_depth") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
+            nb::arg("disable_pgo") = false,
             // Release the GIL for the (potentially long) native device attach so
             // another Python thread can run during it — e.g. a concurrent close()
             // observing INITIALIZING and failing fast (a GIL held for the whole
@@ -3902,7 +3959,9 @@ NB_MODULE(_task_interface, m) {
             "kernels can use get_dma_workspace; init raises if the platform lacks support for the requested workspace. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "
             "The caller keeps that context current and alive through successful finalize. Failed rollback "
-            "retains the binding for explicit finalize and prevents reinitialization."
+            "retains the binding for explicit finalize and prevents reinitialization. "
+            "disable_pgo=True disables A5 HBG online Calendar PGO for temporary DFX use. "
+            "Its use is discouraged in production releases."
         )
         .def("finalize", &ChipWorker::finalize)
         .def("_validate_execution_context", &ChipWorker::validate_execution_context)
@@ -4251,7 +4310,7 @@ NB_MODULE(_task_interface, m) {
             "context manages no workspace, \"unavailable\" when it does but its accounting could not be "
             "read, and \"available\" otherwise. The two failure statuses are distinct on purpose: a "
             "caller protecting teardown must refuse on \"unavailable\" rather than treat it as "
-            "unmanaged. limit_bytes covers the retained temporary buffer and the three pooled arena "
+            "unmanaged. limit_bytes covers HOST argument staging and the pooled arena "
             "regions only (coverage_is_partial is always 1), so it is not a device-wide ceiling."
         )
         .def_prop_ro("pipeline_depth", &ChipWorker::pipeline_depth)

@@ -69,6 +69,8 @@
 
 #include "device_memory_info.h"
 #include "../runtime_status/error_codes.h"
+#include "../platform/include/common/calendar_phase_exchange.h"
+#include "../platform/include/common/calendar_start_gate.h"
 
 // simpler_run takes a pointer to the C++ CallConfig POD (task_interface/
 // call_config.h). Forward-declared so this C-linkage header needn't pull the
@@ -167,8 +169,8 @@ typedef struct PipelineContract {
 /**
  * Where one dispatch came from in the submitting Worker's tree.
  *
- * Carried beside a run's resource identity so that a diagnostic artifact can be
- * attributed to the submission that produced it. **An all-zero
+ * Identifies the Worker and parent task for collective admission and diagnostic
+ * attribution, independently of which diagnostics are enabled. **An all-zero
  * `owner_instance_id` means the whole structure is unstated**, which is what a
  * caller reaching the native lane without a Worker mailbox leaves behind: the
  * remaining fields are then not read, and no consumer may treat their zeros as
@@ -259,7 +261,7 @@ typedef struct NativeRunDescriptor {
      * Worker at launch depth one gets on every run.
      */
     uint32_t joinable_boundary;
-    /** Where this dispatch came from, for diagnostic attribution only. */
+    /** Worker/parent identity for collective admission and artifact attribution. */
     NativeRunProvenance provenance;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
@@ -596,14 +598,20 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
 /** Reserve all enrolled session owners atomically before an implicit backend close. */
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
 
-/** Confirm the backend close, or quarantine all its enrolled owners. */
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+enum {
+    SIMPLER_DOMAIN_RELEASE_UNCONFIRMED = 0,
+    SIMPLER_DOMAIN_RELEASE_CONFIRMED = 1,
+    SIMPLER_DOMAIN_RELEASE_DEFERRED = 2,  // Backend proved it did not start release. Keep revoked views for retry.
+};
+
+/** Settle a reserved backend close using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome);
 
 /** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
 
-/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
+/** Settle a reserved allocation release using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -651,6 +659,17 @@ int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64
  * it would break every module that does not ship in lockstep.
  */
 int simpler_set_retain_runs_ctx(DeviceContextHandle ctx, int32_t enabled);
+
+/**
+ * Bypass the A5 HBG online Calendar PGO cache and training for this context.
+ * Call before the context claims an execution mode. Returns
+ * PTO_RUNTIME_ERR_INVALID_STATE after a mode claim or
+ * PTO_RUNTIME_ERR_UNSUPPORTED for other runtimes. Temporary DFX interface.
+ */
+int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx);
+
+/** Return 1 if callable registration honors the per-callable Calendar PGO policy. */
+int simpler_callable_calendar_pgo_opt_out_supported(void);
 
 /**
  * Raise how many retained runs this context's swimlane collector may hold open
@@ -706,8 +725,8 @@ int simpler_set_dfx_session_ctx(DeviceContextHandle ctx, int32_t enabled);
  * it. A module without this symbol cannot honor a requested limit, and the
  * caller must fail instead of running without that limit.
  *
- * The budget covers the per-slot retained temporary buffer and the three pooled
- * arena regions. It is not a device-wide ceiling; see SimplerWorkspaceReport.
+ * The budget covers HOST argument staging and the pooled arena regions. It is
+ * not a device-wide ceiling; see SimplerWorkspaceReport.
  *
  * @return 0 on success, PTO_RUNTIME_ERR_INVALID_ARGUMENT for a zero budget or a
  *         second call, PTO_RUNTIME_ERR_UNSUPPORTED on a backend that manages no
@@ -1041,7 +1060,12 @@ int simpler_register_callable_v2(
  * platform release-stores the acceptance value only after the real
  * kernel-launch marker; the sink is not retained after this blocking call.
  *
- * @return 0 on success, negative on error (no prep state, NULL ctx/config, etc.).
+ * On A5 HBG, AICPU settles URMA queues before its stream completes.
+ * An unverified drain keeps the Run and its borrowed buffers live.
+ *
+ * @return 0 on success or an error code. On SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE,
+ * keep the context, runtime storage, and borrowed buffers alive while retrying
+ * simpler_finalize_run().
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1088,6 +1112,31 @@ int simpler_run(
 int simpler_prepare_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
+);
+
+/**
+ * Optional A5 HBG pre-START rendezvous for all explicitly declared ranks.
+ * The caller initializes each mapped device window and the config/address
+ * table described by CalendarStartGateConfig; storage stays live until run
+ * retirement. Both Graph and ordinary runs use the same rendezvous.
+ */
+typedef struct CalendarStartGate {
+    uint64_t local_address;
+    uint64_t config_address;
+    uint64_t epoch;
+} CalendarStartGate;
+
+int simpler_prepare_run_with_calendar_start_gate(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarStartGate *gate
+);
+
+/** Prepare with an explicit host phase-selection group and optional start gate.
+ *  The group is borrowed until this synchronous prepare returns.
+ */
+int simpler_prepare_run_with_calendar_selection(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
 );
 
 /** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls
@@ -1164,17 +1213,10 @@ int simpler_submit_run_on_stream(DeviceContextHandle ctx, RuntimeHandle runtime,
 int supports_joined_native_launch_ctx(DeviceContextHandle ctx);
 
 /**
- * Return nonzero when `successor` may be ordered behind `predecessor` while
- * both collect swimlane diagnostics.
- *
- * Separate from `supports_joined_native_launch_ctx` on purpose. That answer is
- * about the context's ability to order two runs at all and is shared by every
- * runtime that can; this one additionally requires the one runtime whose
- * diagnostics collector can hold two runs open, the same effective swimlane
- * level on both sides, no other diagnostic channel, a collector that is
- * retaining and ready and not fatal, and a free retained bucket. Folding the
- * two would make ordinary non-diagnostic early enqueue depend on swimlane
- * capacity.
+ * Return nonzero when two runs may use joined launch with device diagnostics.
+ * Both runs must have compatible effective settings and each enabled collector
+ * must have capacity for the successor. Pairs with all diagnostics disabled use
+ * the ordinary joined launch path.
  *
  * Read-only and allocation-free: it arms nothing, reserves nothing and takes no
  * device action. A nonzero answer is therefore not a reservation — admission
@@ -1214,6 +1256,9 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */
 int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
+/** Optional host-only query after launch. Returns 1 if strong observation synchronizes the runner's shared
+ * Program streams and can finish before the next submission. Other backends retain eager refill. */
+int simpler_run_observes_shared_streams(DeviceContextHandle ctx, RuntimeHandle runtime);
 /** Bind a parent-owned cancellation word before launch. The word must remain
  * mapped until this native run is finalized; only its parent publishes 0 -> 1.
  * Unsupported backends leave the run unchanged. */
@@ -1257,6 +1302,8 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
  * returned copyback is not repeated and the carrier cannot be launched again.
+ * An unverified A5 HBG URMA drain retains the queue claim, domain and borrowed
+ * buffers for device recovery and preserves any earlier execution error.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 

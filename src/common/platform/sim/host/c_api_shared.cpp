@@ -138,8 +138,9 @@ int publish_run_image_impl(Runtime *runtime, const HostApi *api);
 int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
-bool runtime_has_completion_feedback_impl(const Runtime *runtime) __attribute__((weak));
-void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) __attribute__((weak));
+const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
+    __attribute__((weak));
+int runtime_calendar_pgo_supported_impl(void) __attribute__((weak));
 /**
  * Whether this runtime has a producer that reads a task's arguments at that
  * task's own boundaries.
@@ -271,12 +272,13 @@ acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, vo
 }
 
 static int acquire_scheduler_state_storage(
-    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
     if (runner_ctx == nullptr) return -1;
     try {
         return static_cast<SimDeviceRunnerBase *>(runner_ctx)
-            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out);
+            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out, kind);
     } catch (...) {
         return -1;
     }
@@ -357,9 +359,10 @@ static int acquire_run_image_staging(
     }
 }
 
-static std::shared_ptr<void>
-acquire_callable_calendar_cache(void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory) {
-    return static_cast<SimDeviceRunnerBase *>(runner_ctx)->acquire_callable_calendar_cache(callable_id, factory);
+static std::shared_ptr<void> acquire_callable_host_state(
+    void *runner_ctx, int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+) {
+    return static_cast<SimDeviceRunnerBase *>(runner_ctx)->acquire_callable_host_state(callable_id, kind, factory);
 }
 
 static uint64_t upload_chip_callable_buffer_wrapper(void *runner_ctx, const void *callable) {
@@ -611,7 +614,7 @@ static const HostApiOps g_host_api_ops = {
     .get_orchestration_scratch = get_orchestration_scratch,
     .set_orchestration_scratch = set_orchestration_scratch,
     .acquire_scheduler_notifications = acquire_scheduler_notifications,
-    .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
+    .acquire_callable_host_state = acquire_callable_host_state,
 };
 
 /* ===========================================================================
@@ -711,21 +714,37 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
     }
 }
 
+static int domain_release_start_rc(CallerDeviceBuffers::DomainReleaseStartStatus status) {
+    switch (status) {
+    case CallerDeviceBuffers::DomainReleaseStartStatus::Reserved:
+        return 0;
+    case CallerDeviceBuffers::DomainReleaseStartStatus::Busy:
+        return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    case CallerDeviceBuffers::DomainReleaseStartStatus::InvalidState:
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    return PTO_RUNTIME_ERR_INVALID_STATE;
+}
+
+static bool valid_domain_release_outcome(int outcome) {
+    return outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED || outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ||
+           outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+}
+
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_session_release(session) ?
-                   0 :
-                   PTO_RUNTIME_ERR_INVALID_STATE;
+        return domain_release_start_rc(static_cast<SimDeviceRunnerBase *>(ctx)->start_domain_session_release(session));
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (!valid_domain_release_outcome(outcome)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -736,20 +755,19 @@ int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t s
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_buffer_release(session, allocation) ?
-                   0 :
-                   PTO_RUNTIME_ERR_INVALID_STATE;
+        return domain_release_start_rc(
+            static_cast<SimDeviceRunnerBase *>(ctx)->start_domain_buffer_release(session, allocation)
+        );
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (!valid_domain_release_outcome(outcome)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(
-                   session, allocation, confirmed != 0
-               ) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -788,7 +806,7 @@ int finalize_device(DeviceContextHandle ctx) {
         SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
         // Teardown clears the registry, so it is ordered against registration
         // and unregistration. Initialization still relies on the caller contract.
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->native_runs_outstanding()) {
             LOG_ERROR("finalize_device: native run must be finalized first");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -913,6 +931,9 @@ int simpler_init(
 static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    const bool disable_pgo = chip_callable->calendar_pgo_disabled();
+    if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
     if (runner->native_run_active()) {
         LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
@@ -931,7 +952,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
             }
         });
         const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
-        int rc = register_callable_impl(reinterpret_cast<const ChipCallable *>(callable), &host_api, &artifacts);
+        int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
         if (rc != 0) {
             return rc;
         }
@@ -945,7 +966,7 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
         if (artifacts.host_dlopen_handle != nullptr) {
             rc = runner->record_host_orch_callable(
                 callable_id, artifacts.chip_buffer_hash, artifacts.host_dlopen_handle, artifacts.host_orch_func_ptr,
-                std::move(artifacts.signature)
+                std::move(artifacts.signature), disable_pgo
             );
             if (rc == 0) {
                 host_dlopen_guard.dismiss();
@@ -985,7 +1006,7 @@ int simpler_register_callable_v2(
     if (rc != 0) return rc;
     auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
     try {
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->execution_mode_latch().is_kernel()) {
             LOG_ERROR("simpler_register_callable_v2: kernel mode is not supported by the simulator");
             return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -1019,7 +1040,7 @@ int simpler_register_callable_v2(
 int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, const void *callable) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
-    std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+    std::scoped_lock lock(runner->callable_registration_mutex());
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
@@ -1111,7 +1132,7 @@ static SimNativeRunContext *native_run_context(DeviceContextHandle ctx, RuntimeH
     if (ctx == nullptr || runtime == nullptr) return nullptr;
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
-    if (magic != SimNativeRunContext::kMagic) {
+    if (!is_live_native_run_magic(magic)) {
         LOG_ERROR("%s: runtime does not contain a prepared native run", operation);
         return nullptr;
     }
@@ -1165,9 +1186,9 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     return execution_rc;
 }
 
-int simpler_prepare_run(
+static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *phase_group
 ) {
     // The thread owns capture/prepare state even when a recursive call names
     // another runner or disables capture. Hold admission through all cleanup.
@@ -1205,7 +1226,7 @@ int simpler_prepare_run(
     }
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
-    if (magic == SimNativeRunContext::kMagic) {
+    if (is_live_native_run_magic(magic)) {
         LOG_ERROR("simpler_prepare_run: runtime already contains a prepared run; finalize it before reuse");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1230,6 +1251,7 @@ int simpler_prepare_run(
                                       pipeline_resource_banks_for_slot(*contract, descriptor->pipeline_slot) :
                                       RegionBanks{};
         state = new (runtime) SimNativeRunContext(runner, *config, trace_hid, *descriptor, &g_host_api_ops, banks);
+        state->host_api.set_calendar_phase_group(phase_group);
         if (!runner->try_acquire_native_run(state, state->identity(), &state->launch_permit)) {
             LOG_ERROR("simpler_prepare_run: another native run is active on this device context");
             destroy_native_run_context(state);
@@ -1271,6 +1293,7 @@ int simpler_prepare_run(
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
+        state->host_api.set_calendar_phase_group(nullptr);
         // The bind prepared this run's device image into staging the slot owns;
         // this publishes it, before anything else touches the device arena. Two
         // calls rather than one because the write is orderable on its own: the
@@ -1313,6 +1336,28 @@ int simpler_prepare_run(
         publish_released_preparation(runtime, descriptor->run_epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int runtime_calendar_phase_selection_supported_impl(void) __attribute__((weak));
+
+int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, nullptr);
+}
+
+int simpler_prepare_run_with_calendar_selection(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor, const CalendarPhaseGroup *group, const CalendarStartGate *gate
+) {
+    if (group == nullptr || group->group_id == 0 || group->size < 2 || group->rank >= group->size ||
+        group->allgather == nullptr)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (gate != nullptr || runtime_calendar_phase_selection_supported_impl == nullptr ||
+        runtime_calendar_phase_selection_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, group);
 }
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
@@ -1384,16 +1429,16 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
 
 static void collect_completion_feedback(SimNativeRunContext *state) {
     if (!state->physical_complete || state->completion_rc != 0 || state->completion_feedback_attempted ||
-        state->runtime == nullptr || runtime_has_completion_feedback_impl == nullptr ||
-        runtime_collect_completion_feedback_impl == nullptr ||
-        !runtime_has_completion_feedback_impl(state->runtime.get()))
+        state->runtime == nullptr || runtime_completion_feedback_impl == nullptr)
         return;
+    const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
+    if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
     const auto slot = state->descriptor.pipeline_slot;
     const auto epoch = state->descriptor.run_epoch;
     try {
         if (state->runner->device_run_terminal(slot, epoch).state == DeviceRunTerminalState::Succeeded)
-            runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
+            (*feedback)(state->host_api);
     } catch (...) {
         LOG_WARN("Completion feedback could not be collected (%s)", state->trace_attrs);
     }
@@ -1706,6 +1751,7 @@ int simpler_run(
     if (rc != 0) return rc;
     rc = simpler_launch_run(ctx, runtime);
     if (rc == 0) rc = simpler_wait_run(ctx, runtime);
+    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
     int finalize_rc = simpler_finalize_run(ctx, runtime);
     return finalize_rc != 0 ? finalize_rc : rc;
 }
@@ -1766,7 +1812,7 @@ int simpler_unregister_callable(DeviceContextHandle ctx, int32_t callable_id) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         SimDeviceRunnerBase *runner = static_cast<SimDeviceRunnerBase *>(ctx);
-        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        std::scoped_lock lock(runner->callable_registration_mutex());
         if (runner->native_run_active()) {
             LOG_ERROR(
                 "simpler_unregister_callable: native run must be finalized before mutating the callable registry"
@@ -1827,6 +1873,24 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx) {
         return static_cast<SimDeviceRunnerBase *>(ctx)->committed_device_memory();
     } catch (...) {
         return 0;
+    }
+}
+
+int simpler_callable_calendar_pgo_opt_out_supported(void) {
+    return runtime_calendar_pgo_supported_impl != nullptr && runtime_calendar_pgo_supported_impl() != 0;
+}
+
+int simpler_disable_calendar_pgo_ctx(DeviceContextHandle ctx) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (runtime_calendar_pgo_supported_impl == nullptr || runtime_calendar_pgo_supported_impl() == 0)
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    auto *runner = static_cast<SimDeviceRunnerBase *>(ctx);
+    try {
+        if (runner->execution_mode_latch().is_latched()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner->disable_calendar_pgo();
+        return 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 

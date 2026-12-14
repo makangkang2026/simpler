@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "scheduler/argument_replicas.h"
+
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +31,7 @@
 #include "common/host_phase_kind.h"
 #include "common/unified_log.h"
 #include "host_log.h"
+#include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
@@ -39,6 +42,7 @@
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
+#include "calendar_phase_placement.h"
 #include "graph_template.h"
 #include "region_plan.h"
 #include "profiling.h"
@@ -140,13 +144,68 @@ inline TemplateResult gather_graph_inputs(
     return TemplateResult{};
 }
 
+struct GraphStructureDifference {
+    int64_t task;
+    const char *field;
+    uint64_t expected;
+    uint64_t actual;
+};
+
+inline std::optional<GraphStructureDifference>
+graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTemplate &actual) {
+    if (expected.tasks.size() != actual.tasks.size())
+        return GraphStructureDifference{-1, "task_count", expected.tasks.size(), actual.tasks.size()};
+    for (size_t task = 0; task < expected.tasks.size(); ++task) {
+        const auto &before = expected.tasks[task];
+        const auto &after = actual.tasks[task];
+        const int64_t id = static_cast<int64_t>(task);
+        const auto expected_begin = expected.fanin_offsets[task];
+        const auto actual_begin = actual.fanin_offsets[task];
+        const auto expected_count = expected.fanin_offsets[task + 1] - expected_begin;
+        const auto actual_count = actual.fanin_offsets[task + 1] - actual_begin;
+        const GraphStructureDifference fields[] = {
+            {id, "block_num", before.block_num, after.block_num},
+            {id, "active_mask", before.active_mask, after.active_mask},
+            {id, "subtask_total", before.subtask_total, after.subtask_total},
+            {id, "sync_start", before.sync_start, after.sync_start},
+            {id, "has_predicate", before.has_predicate, after.has_predicate},
+            {id, "sink", before.sink, after.sink},
+            {id, "may_defer", before.may_defer, after.may_defer},
+            {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
+        };
+        for (const auto &field : fields)
+            if (field.expected != field.actual) return field;
+        for (size_t lane = 0; lane < before.kernel_ids.size(); ++lane) {
+            if ((before.active_mask & (1U << lane)) && before.kernel_ids[lane] != after.kernel_ids[lane])
+                return GraphStructureDifference{
+                    id, "kernel_id", static_cast<uint64_t>(before.kernel_ids[lane]),
+                    static_cast<uint64_t>(after.kernel_ids[lane])
+                };
+        }
+        for (int32_t edge = 0; edge < expected_count; ++edge) {
+            const auto expected_fanin = expected.fanin_indices[expected_begin + edge];
+            const auto actual_fanin = actual.fanin_indices[actual_begin + edge];
+            if (expected_fanin != actual_fanin)
+                return GraphStructureDifference{
+                    id, "fanin", static_cast<uint64_t>(expected_fanin), static_cast<uint64_t>(actual_fanin)
+                };
+        }
+    }
+    return std::nullopt;
+}
+
+struct GraphConfigStructures {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, HostGraphTemplate> by_config;
+};
+
 inline bool validate_graph_config_structures(
-    CalendarCache &cache, const GraphInputs &graph,
+    GraphConfigStructures &structures, const GraphInputs &graph,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints
 ) {
     std::vector<bool> checked(graph.templates.size(), false);
     std::unordered_map<uint64_t, const HostGraphTemplate *> pending;
-    const std::lock_guard<std::mutex> lock(cache.mutex);
+    const std::scoped_lock lock(structures.mutex);
     for (const auto &invocation : graph.invocations) {
         const auto index = invocation.template_index;
         if (checked[index]) continue;
@@ -160,9 +219,9 @@ inline bool validate_graph_config_structures(
         }
         const auto &identity = hint->second;
         const auto &body = graph.templates[index];
-        const auto saved = cache.graph_structures.find(identity.config_id);
+        const auto saved = structures.by_config.find(identity.config_id);
         const HostGraphTemplate *expected = nullptr;
-        if (saved == cache.graph_structures.end()) {
+        if (saved == structures.by_config.end()) {
             const auto [entry, inserted] = pending.try_emplace(identity.config_id, &body);
             if (inserted) continue;
             expected = entry->second;
@@ -180,7 +239,7 @@ inline bool validate_graph_config_structures(
         }
     }
     for (const auto &[id, body] : pending)
-        cache.graph_structures.try_emplace(id, *body);
+        structures.by_config.try_emplace(id, *body);
     return true;
 }
 
@@ -200,13 +259,41 @@ inline int checked_urma_bindings_layout(
     return 0;
 }
 
+struct HostPreparePlan : RetainedHostPrepareState {
+    sm_layout::SegmentOffsets device_segments{};
+    std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
+    std::vector<int32_t> phase_anchors;
+};
+
+// The scheduler reads the packed task records while it binds counters.
+struct CalendarTaskImage {
+    void *data{nullptr};
+    uint64_t bytes{0};
+    int pack(const HostApi &api, const HostPreparePlan &plan, const sm_layout::HeapRebase &heap, void *device_sm) {
+        bytes = plan.image_bytes;
+        constexpr size_t alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
+        static_assert(DeviceArena::kDefaultBaseAlign % alignment == 0);
+        if (api.acquire_run_image_staging(bytes, alignment, &data, 0) != 0 || data == nullptr) {
+            LOG_ERROR("A5 HBG: staging for a %" PRIu64 "-byte task image is unavailable", bytes);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        const uint64_t packed = task_image::pack(
+            static_cast<const char *>(plan.host_sm), plan.task_capacity, plan.bind_usage, plan.device_segments, heap,
+            static_cast<char *>(data), reinterpret_cast<uint64_t>(device_sm)
+        );
+        always_assert(packed == plan.image_bytes);
+        return 0;
+    }
+};
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm, bool enable_peer_hints
+    const sm_layout::HeapRebase &heap
 ) {
+    const auto &calendar_hints = plan.calendar_hints;
+    const int32_t total_tasks = plan.total_tasks;
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
@@ -238,11 +325,14 @@ inline int publish_calendar_state(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    for (int32_t id : plan.phase_anchors) {
+        if (id < 0 || id >= total_tasks) return PTO_RUNTIME_ERR_INTERNAL;
+        inputs[id].phase_anchor = true;
+    }
     std::vector<int32_t> edges;
     std::vector<size_t> edge_begin(task_count, 0);
     uint64_t mix_task_count = 0;
-    // Each GRAPH task places its body's blocks, and holds one of its own that
-    // no list carries.
+    // Each Graph body contributes its executable blocks.
     uint64_t block_total = graph.body_blocks;
     uint64_t defer_rows = 0;
     for (size_t t = 0; t < task_count; ++t) {
@@ -254,13 +344,12 @@ inline int publish_calendar_state(
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
             mix_task_count += tmpl.mix_task_count;
-            ++block_total;
             defer_rows += tmpl.defer_rows;
         } else if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
             input.may_defer = slot.may_defer;
-            input.barrier_resources_available = graph.invocations.empty();
+            input.barrier_resources_available = true;
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -320,17 +409,42 @@ inline int publish_calendar_state(
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
     for (auto &phase : phases)
         phase.allow_cross_group_handoffs = !simulated;
+    const auto callable_id = runtime->get_active_callable_id();
+    if (!graph.invocations.empty()) {
+        auto structures = std::static_pointer_cast<GraphConfigStructures>(api->acquire_callable_host_state(
+            callable_id, CallableHostStateKind::GraphConfigStructures, []() -> std::shared_ptr<void> {
+                return std::make_shared<GraphConfigStructures>();
+            }
+        ));
+        if (structures != nullptr && !validate_graph_config_structures(*structures, graph, calendar_hints))
+            return PTO_RUNTIME_ERR_INTERNAL;
+    }
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
-            api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
+            api->acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
-        if (cache != nullptr && !graph.invocations.empty() &&
-            !validate_graph_config_structures(*cache, graph, calendar_hints))
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const auto *phase_group = api->calendar_phase_group();
+        std::optional<uint64_t> outer_signature_id;
+        if (cache != nullptr &&
+            (phase_group != nullptr || std::any_of(phases.begin(), phases.end(), [](const auto &phase) {
+                 return phase.invocation < 0;
+             }))) {
+            auto signature = make_calendar_key(*runtime, inputs, task_metadata);
+            {
+                const std::scoped_lock lock(cache->mutex);
+                auto &signatures = cache->outer_signatures;
+                outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
+            }
+            if (phase_group != nullptr || !graph.invocations.empty())
+                calendar_phase_detail::use_sampled_ordinary_placement(
+                    *cache, *outer_signature_id, inputs, graph_plan, cluster_count, phases, phase_group
+                );
+        } else if (phase_group != nullptr) {
+            (void)calendar_phase_detail::exchange_phase_status(*phase_group, 0, 0, 0, false, false, 0);
+        }
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
-        std::optional<uint64_t> outer_signature_id;
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -340,35 +454,25 @@ inline int publish_calendar_state(
             entry.phase = &phase;
             if (cache == nullptr) {
                 auto initial = std::make_shared<CalendarPlan>();
-                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get())) break;
+                if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
+                    break;
                 entry.plan = std::move(initial);
                 continue;
             }
             CalendarKey key;
             if (phase.invocation < 0) {
-                if (!outer_signature_id) {
-                    auto signature = make_calendar_key(*runtime, inputs, task_metadata, enable_peer_hints);
-                    const std::lock_guard<std::mutex> lock(cache->mutex);
-                    auto &signatures = cache->outer_signatures;
-                    outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
-                }
-                key = {static_cast<uint64_t>(CalendarKeyKind::OUTER), *outer_signature_id, phase.task_ids.size()};
-                key.insert(key.end(), phase.task_ids.begin(), phase.task_ids.end());
-                for (size_t id = 0; id < phase.tasks.size(); ++id) {
-                    key.push_back(phase.fanins[id].size());
-                    key.insert(key.end(), phase.fanins[id].begin(), phase.fanins[id].end());
-                }
+                key = make_ordinary_phase_key(*outer_signature_id, phase);
             } else {
                 const auto &invocation = graph.invocations[phase.invocation];
                 auto &recorded_graph = graph.graphs[invocation.template_index];
                 const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
-                if (hint != calendar_hints.end() && hint->second.calendar_hash.has_value()) {
-                    const auto calendar_hash = *hint->second.calendar_hash;
+                const auto calendar_hash = hint != calendar_hints.end() ? hint->second.calendar_hash : std::nullopt;
+                if (calendar_hash.has_value()) {
                     if (recorded_graph.signature.empty())
                         recorded_graph.signature =
                             make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
                     key =
-                        make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, recorded_graph.signature);
+                        make_bucket_graph_calendar_key(hint->second.graph_id, *calendar_hash, recorded_graph.signature);
                 } else {
                     if (recorded_graph.exact.empty()) {
                         recorded_graph.exact.resize((recorded_graph.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
@@ -399,7 +503,7 @@ inline int publish_calendar_state(
             if (log_cache_events) event.key_id = calendar_key_id(key);
             std::unique_lock<std::mutex> lock(cache->mutex);
             if (const auto found = cache->plans.find(key); found != cache->plans.end()) {
-                entry.plan = found->second;
+                entry.plan = found->second.plan;
                 event.status = "HIT";
                 continue;
             }
@@ -412,41 +516,57 @@ inline int publish_calendar_state(
             }
             auto initial = std::make_shared<CalendarPlan>();
             const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
-            if (!build_static_calendar(
-                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
-                ))
+            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}))
                 break;
             if (whole_calendar) {
                 using namespace range_calendar_detail;
                 auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared, enable_peer_hints)) break;
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
                 initial->prepared = std::move(prepared);
             }
+            event.status = "MISS";
+            entry.plan = initial;
+            if (api->calendar_feedback_mode() == CalendarFeedbackMode::Disabled) continue;
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
             sample->cluster_count = cluster_count;
-            sample->allow_fused_fanins = whole_calendar;
+            sample->cache_prepared_prefix = whole_calendar;
+            sample->retain_costs = phase.invocation < 0 && !graph.invocations.empty();
             sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
-            sample->enable_peer_hints = enable_peer_hints;
+            if (phase_group != nullptr && phase_group->size > 1 &&
+                std::any_of(phase.tasks.begin(), phase.tasks.end(), calendar_sample_cohort))
+                sample->sample_group = phase_group->group_id;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
-            entry.plan = std::move(initial);
             entry.sample = true;
             training[n] = sample;
-            event.status = "MISS";
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
+                api->pmu_enabled() ? task_metadata.data() : nullptr
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
 
+    // The launch packet places the Graph section before the task image.
+    if (graph.section_bytes != 0) {
+        uint32_t source = 0;
+        uint64_t base = 0;
+        if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
+            LOG_ERROR("A5 HBG calendar: failed to publish %u Graph Definition bytes", graph.section_bytes);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
+    }
+    CalendarTaskImage image;
+    if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr()); rc != 0) return rc;
+    const void *uploaded_sm = image.data;
+    const auto &device_segments = plan.device_segments;
     CalendarArgsDumpPlan dump{};
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     if (!plan_calendar_args_dump(
@@ -456,38 +576,104 @@ inline int publish_calendar_state(
         LOG_ERROR("A5 HBG calendar: could not plan argument capture");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
     PercounterLayout layout{};
     if (!plan_layout(
             task_count, block_total, &layout, cluster_count, mix_task_count, graph.layout, defer_rows,
             runtime->dev.chip_swimlane_level, calendar.uses_cluster_input_share,
-            calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0
+            calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0, calendar_header.boundary_count
         )) {
         LOG_ERROR("A5 HBG calendar: state layout overflow");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     constexpr uint64_t alignment = 128;
-    if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return PTO_RUNTIME_ERR_INTERNAL;
+    if (calendar_header.execution_bytes > SIZE_MAX - alignment ||
+        layout.total_size > SIZE_MAX - alignment - calendar_header.execution_bytes)
+        return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
-    const uint64_t calendar_end = calendar_offset + calendar.bytes.size();
-    uint64_t allocation_size = calendar_end;
+    const size_t calendar_upload = calendar.bytes.size();
+    const uint64_t calendar_end = calendar_offset + calendar_header.execution_bytes;
+    uint64_t bindings_offset = 0;
+    uint64_t bindings_end = calendar_end;
+    const auto &urma_domains = api->urma.domains;
+    const int bindings_rc =
+        checked_urma_bindings_layout(calendar_end, urma_domains.size(), &bindings_offset, &bindings_end);
+    if (bindings_rc != 0) return bindings_rc;
+    uint64_t allocation_size = bindings_end;
     uint64_t dump_offset = 0;
     if (dump.layout.total_size != 0) {
-        if (calendar_end > SIZE_MAX - alignment) return PTO_RUNTIME_ERR_INTERNAL;
-        dump_offset = (calendar_end + alignment - 1) & ~(alignment - 1);
+        if (bindings_end > SIZE_MAX - alignment) return PTO_RUNTIME_ERR_INTERNAL;
+        dump_offset = (bindings_end + alignment - 1) & ~(alignment - 1);
         if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
-    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
+    // Host uploads ordinary argument copies. AICPU fills Graph copies before START.
+    if (allocation_size > SIZE_MAX - (alignment - 1)) return PTO_RUNTIME_ERR_INTERNAL;
+    const uint64_t copies_begin = (allocation_size + alignment - 1) & ~(alignment - 1);
+    allocation_size = copies_begin;
+    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    std::vector<uint64_t> copy_offsets(layout.task_count);
+    const auto reserve_copies = [&](size_t id, uint32_t tensors) {
+        const size_t bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
+        if (tensors > MAX_TENSOR_ARGS || allocation_size > SIZE_MAX - bytes) return false;
+        copy_offsets[id] = allocation_size;
+        allocation_size += bytes;
+        return true;
+    };
+    for (size_t id = 0; id < task_count; ++id) {
+        const auto &input = inputs[id];
+        if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
+        const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
+        if ((payload.tensor_count || payload.scalar_count) && !reserve_copies(id, payload.tensor_count))
+            return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const uint64_t ordinary_copies_end = allocation_size;
+    size_t body_id = task_count;
+    for (const auto &invocation : graph.invocations) {
+        for (const auto &task : graph.templates[invocation.template_index].tasks) {
+            if (task.active_mask && task.prefetch.argument_bytes &&
+                !reserve_copies(body_id, task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor)))
+                return PTO_RUNTIME_ERR_INTERNAL;
+            ++body_id;
+        }
+    }
     void *device_state = nullptr;
     void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(
-            static_cast<size_t>(allocation_size), alignof(PercounterControl), &device_state, &host_base
-        ) != 0 ||
+    if (api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base) !=
+            0 ||
         device_state == nullptr || host_base == nullptr) {
-        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", layout.total_size);
+        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    std::shared_ptr<void> sample_owner;
+    bool collect_sample = calendar_header.sample_index_offset != 0;
+    if (collect_sample && api->calendar_feedback_mode() == CalendarFeedbackMode::Background) {
+        // Reserve ordinary execution capacity first so a held sample cannot
+        // prevent the next same-sized run from binding.
+        void *sample_device = nullptr;
+        void *sample_host = nullptr;
+        const int rc = api->acquire_calendar_sample_storage(
+            allocation_size, alignof(PercounterControl), &sample_device, &sample_host, sample_owner
+        );
+        if (rc == 0 && sample_device != nullptr && sample_host != nullptr && sample_owner) {
+            device_state = sample_device;
+            host_base = sample_host;
+        } else {
+            training.clear();
+            collect_sample = false;
+        }
+    }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
+    void *device_profiling = nullptr;
+    void *host_profiling = nullptr;
+    if (layout.profiling_bytes != 0 && (api->acquire_scheduler_state_storage(
+                                            layout.profiling_bytes, SCHEDULER_STATE_ALIGNMENT, &device_profiling,
+                                            &host_profiling, SchedulerStorageKind::Profiling
+                                        ) != 0 ||
+                                        device_profiling == nullptr || host_profiling == nullptr)) {
+        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " profiling bytes", layout.profiling_bytes);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 
     SchedulerDoneNotifications notifications{};
     // The last SET slot is a run-wide lifecycle word. Keep it out of the
@@ -512,12 +698,18 @@ inline int publish_calendar_state(
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    if (!build_tables(inputs, layout, host_base, external, graph_plan)) {
+    if (!build_tables(inputs, layout, host_base, external, graph_plan, host_profiling)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    for (size_t id = task_count; id < copy_offsets.size(); ++id) {
+        if (copy_offsets[id] == 0) continue;
+        const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch);
+        auto patch = calendar.load<CalendarDispatchPatch>(offset);
+        patch.argument_replica_base = device_base + copy_offsets[id];
+        calendar.store(offset, patch);
+    }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
@@ -563,21 +755,50 @@ inline int publish_calendar_state(
             );
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (copy_offsets[id] != 0) {
+            const auto first = copy_offsets[id];
+            counters[id].argument_replica_base = device_base + first;
+            for (uint32_t i = 0; i < CALENDAR_DISPATCH_REPLICAS - 1; ++i) {
+                const auto offset = first + i * calendar_argument_copy_bytes(tensors);
+                calendar_copy_arguments(
+                    static_cast<uint8_t *>(host_base) + offset, device_base + offset, payload.tensor_data(),
+                    arguments[id].args, tensors, scalars
+                );
+            }
+        }
+    }
+    if (ordinary_copies_end != copies_begin) {
+        runtime->add_pending_metadata(
+            static_cast<uint8_t *>(device_state) + copies_begin, static_cast<uint8_t *>(host_base) + copies_begin,
+            ordinary_copies_end - copies_begin, HostPhaseKind::Count, {}
+        );
     }
 
-    if (graph.section_bytes != 0) {
-        uint32_t source = 0;
-        uint64_t base = 0;
-        if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
-            LOG_ERROR("A5 HBG calendar: failed to publish %u recorded Graph bytes", graph.section_bytes);
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
-    }
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        control->calendar_sample_epoch = collect_sample ? api->run_epoch() : 0;
+        control->calendar_sample_completed_epoch = 0;
+        if (!urma_domains.empty()) {
+            auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
+            for (size_t i = 0; i < urma_domains.size(); ++i)
+                bindings[i] = urma_domains[i].binding;
+            control->urma = {bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size()), 0};
+            control->urma_drain = {};
+            api->urma.report_address = device_base + layout.control_offset + offsetof(PercounterControl, urma_drain);
+            api->urma.report_epoch = control->async_run_epoch;
+            runtime->add_pending_metadata(
+                static_cast<std::byte *>(device_state) + bindings_offset, bindings, bindings_end - bindings_offset,
+                HostPhaseKind::Count, {}
+            );
+        }
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size - layout.control_offset;
+        control->profiling_address = reinterpret_cast<uint64_t>(device_profiling);
+        if (host_profiling != nullptr) {
+            runtime->add_pending_metadata(
+                device_profiling, host_profiling, layout.profiling_upload_bytes, HostPhaseKind::Count, {}
+            );
+        }
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
@@ -590,15 +811,15 @@ inline int publish_calendar_state(
                 HostPhaseKind::Count, {}
             );
         }
-        if (!bind_range_calendar(calendar, device_base, layout, host_base, notifications.addresses)) {
+        if (!bind_range_calendar(calendar, layout, host_base, notifications.addresses)) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
-        std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());
+        std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
         runtime->add_pending_metadata(
-            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar.bytes.size(),
+            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
             HostPhaseKind::Count, {}
         );
         for (size_t p = 0; log_cache_events && p < range_inputs.size(); ++p) {
@@ -612,25 +833,34 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u completion_barriers=%u "
-            "has_deferred_tasks=%u",
-            calendar.peer_single_waits, calendar.peer_double_waits, calendar.peer_spmd_edges,
-            calendar.peer_spmd_wait_rows, calendar.barrier_count, calendar_header.has_deferred_tasks
+            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u", calendar.barrier_count,
+            calendar_header.has_deferred_tasks
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)
             ++fusion_counts[group.producer_count];
         LOG_INFO(
-            "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u phase_slots=%u fanin_slots=%u "
+            "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u boundaries=%u fanin_slots=%u "
             "fused_fanins=%zu fused_2=%zu fused_3=%zu fused_4=%zu",
             calendar_header.range_count, phases.size(), graph.invocations.size(), calendar_header.notify_slots_count,
-            calendar.phase_slot_count, calendar.fanin_slot_count, calendar.fused_fanins.size(), fusion_counts[2],
+            calendar_header.boundary_count, calendar.fanin_slot_count, calendar.fused_fanins.size(), fusion_counts[2],
             fusion_counts[3], fusion_counts[4]
         );
-        if (calendar_header.sample_index_offset != 0) {
+        if (collect_sample) {
             runtime->on_pending_execution_complete(
-                [training = std::move(training), offsets = std::move(calendar.sample_offsets),
-                 timings_base = device_base + calendar_offset](const HostApi &run_api) {
+                [sample_owner = std::move(sample_owner), training = std::move(training),
+                 offsets = std::move(calendar.sample_offsets), timings_base = device_base + calendar_offset,
+                 completed =
+                     device_base + layout.control_offset + offsetof(PercounterControl, calendar_sample_completed_epoch),
+                 expected = control->calendar_sample_epoch](const HostApi &run_api) {
+                    uint64_t epoch = 0;
+                    const int rc =
+                        run_api.copy_from_device(&epoch, reinterpret_cast<const void *>(completed), sizeof(epoch));
+                    if (rc != 0) {
+                        LOG_WARN("A5 calendar: sample epoch readback failed: %d", rc);
+                        return;
+                    }
+                    if (epoch != expected) return;
                     for (size_t p = 0; p < training.size(); ++p) {
                         if (training[p] == nullptr) continue;
                         try {
@@ -643,15 +873,19 @@ inline int publish_calendar_state(
             );
         }
     }
-    retain_profile_state(runtime, api, device_state, layout, folded, inline_completed_task_ids);
+    retain_profile_state(
+        runtime, api, device_profiling, layout, folded, inline_completed_task_ids, graph.invocations, calendar_hints,
+        calendar, graph_plan
+    );
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
                                calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
-        !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+    if (has_idle_tail && (layout.profiling_level == 0 || layout.profiling_level == 2) && dump_offset == 0 &&
+        !api->pmu_enabled() && !calendar.has_task_timing &&
+        std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
             return input.sample;
         })) {
         // An all-empty calendar encodes zero and uses the full worker path.
@@ -661,6 +895,10 @@ inline int publish_calendar_state(
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
+    );
+    runtime->set_pending_publication(
+        runtime->get_gm_sm_ptr(), image.data, image.bytes, plan.bind_usage.fanin_elems, plan.bind_usage.tensor_elems,
+        plan.bind_usage.scalar_elems
     );
     return 0;
 }

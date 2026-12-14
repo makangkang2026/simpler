@@ -286,7 +286,7 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if not topology.uses_direct_l2:
+                if not topology.uses_native_progress:
                     raise TimeoutError("MPI startup gate timed out waiting for all ranks")
                 missing = sorted(set(range(first_rank, topology.world_size)).difference(peers))
                 failure = TimeoutError(
@@ -350,12 +350,12 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
             _gate_send(peers[rank], response)
         if external is not None:
             if _gate_recv(external[0], deadline).get("state") != "joined":
-                raise RuntimeError("L3 did not confirm its MPI communicator")
+                raise RuntimeError("the application did not confirm its MPI communicator")
             for rank in sorted(peers):
                 try:
                     _gate_send(peers[rank], {"token": token, "state": "initialize_l2"})
                 except OSError as exc:
-                    raise _DeviceAdmissionFailure(f"could not admit MPI L2 rank {rank}") from exc
+                    raise _DeviceAdmissionFailure(f"could not admit MPI Worker rank {rank}") from exc
     except BaseException as exc:
         if failure is None:
             for peer in peers.values():
@@ -471,8 +471,8 @@ def run_supervisor(
     for compact entries follow their original L3 ranks through the expansion.
     """
     topology, rank_map = _load_launch_topology(topology_path, expand_l2)
-    if external_controller is not None and (topology.controller_level != 3 or startup_by_rank is not None):
-        raise ValueError("external MPI controllers require an independent L3 topology")
+    if external_controller is not None and (not topology.uses_native_progress or startup_by_rank is not None):
+        raise ValueError("external MPI controllers require a native Direct MPI topology without rank bootstrap records")
     control, external_session_id = external_controller or (None, 0)
     first_rank = int(control is not None)
     startup_payloads = None
@@ -498,7 +498,7 @@ def run_supervisor(
     job_id = secrets.token_hex(16)
     ledger = MpiDirectCleanupLedger(topology, job_id, session_id)
     try:
-        coordinate_failure = topology.uses_direct_l2
+        coordinate_failure = topology.uses_native_progress
         with (
             _job_termination_handlers(),
             _CleanupReceiver(topology.controller_host, gate_token, ledger, coordinate_failure) as receiver,

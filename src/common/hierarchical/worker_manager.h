@@ -101,12 +101,14 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 7;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 8;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
 // anything longer is truncated + NUL-terminated.
 static constexpr size_t MAILBOX_ERROR_MSG_SIZE = 256;
+// A collective release may be retried once every participant has retired its uses.
+static constexpr int32_t MAILBOX_ERROR_DEFERRED = 2;
 
 /**
  * Request frames: how many payload hand-offs may be outstanding at once.
@@ -529,6 +531,7 @@ enum class WorkerEndpointKind : int32_t {
     REMOTE_L3 = 1,
     MPI_GROUP_MAILBOX = 2,
     REMOTE_L2 = 3,
+    MPI_SUB = 4,
 };
 
 struct WorkerEndpointCaps {
@@ -539,6 +542,7 @@ struct WorkerEndpointCaps {
     bool supports_control{true};
     uint32_t max_inflight_tasks{1};
     bool supports_frame_staging{false};
+    bool supports_host_staging{false};
     std::string transport{"local-mailbox"};
 };
 
@@ -1156,6 +1160,7 @@ public:
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
+    void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub(void *mailbox, size_t mailbox_bytes, int child_pid = -1);
 
     // `on_complete` and `on_accept` are non-throwing contracts: the endpoint lane invokes
@@ -1285,6 +1290,7 @@ private:
     std::vector<LocalNextLevelEntry> next_level_entries_;
     std::vector<LocalSubEntry> sub_entries_;
     std::vector<std::unique_ptr<WorkerEndpoint>> next_level_endpoint_entries_;
+    std::vector<std::unique_ptr<WorkerEndpoint>> sub_endpoint_entries_;
 
     std::vector<std::unique_ptr<WorkerThread>> next_level_threads_;
     std::vector<std::unique_ptr<WorkerThread>> sub_threads_;

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,7 +34,7 @@
 #include "../task_interface/task_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
-#include "platform_comm/ccu/ccu_native_module.h"
+#include "task_interface/ccu_build_identity.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -88,7 +89,20 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class CoreSwimlaneCaptureFailed : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class UnsupportedRuntimeOperation : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Physical communication windows were reclaimed, but removing old host-side
+// handshake marker files failed. New domain admission stays closed, while
+// callers and base teardown may treat window reclamation as confirmed.
+class CommMarkerCleanupError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -154,13 +168,16 @@ public:
     /// and simulator virtual devices do not participate in that reservation.
     /// Logical terminal close without confirmed cleanup retains the device
     /// reservation until process exit; it does not establish device recovery.
+    /// disable_pgo=true bypasses A5 HBG online Calendar PGO for temporary DFX
+    /// use. Its use is discouraged in production releases.
 
     void init(
         const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
         const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt
+        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
+        bool disable_pgo = false
     );
 
     /**
@@ -226,7 +243,9 @@ public:
      * this run's failure.
      */
     enum class NativeLaunch : int { Launched, DiagnosticCreditFull };
-    NativeLaunch launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream = nullptr);
+    NativeLaunch launch_native_run(
+        const ChipWorkerNativeRun &run, void *caller_stream = nullptr, bool *observes_shared_streams = nullptr
+    );
     void validate_caller_stream(void *caller_stream);
     void validate_execution_context() const;
     /**
@@ -244,7 +263,8 @@ public:
      * `launch_native_run` does.
      */
     bool launch_native_run_joined(
-        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr
+        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr,
+        bool *observes_shared_streams = nullptr
     );
     bool poll_native_run(const ChipWorkerNativeRun &run);
     void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
@@ -662,6 +682,8 @@ public:
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
 
 private:
+    void require_callable_calendar_pgo_support(const ChipCallable &callable) const;
+
     struct DeviceGroup {
         std::string directory;
         std::vector<int32_t> device_ids;
@@ -725,6 +747,7 @@ private:
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
+    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
     using CommGetWindowSizeFn = int (*)(void *, size_t *);
@@ -748,6 +771,7 @@ private:
     using CommGlobalDomainImportFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *);
     using CommGlobalDomainReleaseFn = int (*)(uint64_t);
     using CommBarrierFn = int (*)(void *);
+    using CommNotifyCleanupFailedFn = void (*)(void *);
     using CommDestroyFn = int (*)(void *);
     using KernelSupportedFn = decltype(&simpler_kernel_mode_supported);
     using KernelInitFn = decltype(&simpler_kernel_mode_init);
@@ -758,21 +782,35 @@ private:
         void *handle = nullptr;
         void *stream = nullptr;
         bool is_base = false;
+        bool handle_consumed = false;
+        uint64_t owner_pid = 0;
         uint64_t device_ctx = 0;
         uint64_t local_window_base = 0;
         size_t window_size = 0;
+        int nranks = 0;
     };
 
     void *create_comm_stream_checked(const char *op_name);
     int destroy_comm_stream_best_effort(void *stream, int *rc);
     CommSession *find_comm_session(uint64_t comm_handle);
-    CommSession *create_comm_session(void *handle, void *stream, bool is_base);
+    CommSession *create_comm_session(void *handle, void *stream, bool is_base, int nranks = 0);
     int destroy_comm_session(CommSession &session);
+    int destroy_comm_sessions();
     void release_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
     );
+    enum class CommReleaseMode { LocalAbort, Collective, CollectiveWithVote };
+    template <typename Begin, typename Vote, typename Release, typename Finish>
+    int run_comm_release(
+        void *handle, bool has_owner, CommReleaseMode mode, const char *invalid_owner, Begin begin, Vote vote,
+        Release release, Finish finish
+    );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
-    void clear_comm_sessions();
+    int clear_comm_sessions();
+    bool has_recoverable_ccu_runs() const noexcept;
+    void notify_comm_session_cleanup_failed(const CommSession &session) const noexcept;
+    void notify_comm_cleanup_failed() const noexcept;
+    void notify_untracked_comm_handle_cleanup_failed(void *handle) const noexcept;
     void retain_unconfirmed_comm_cleanup() noexcept;
     void retain_unconfirmed_ccu_cleanup() noexcept;
     void retain_unconfirmed_comm_stream(void *stream);
@@ -783,6 +821,9 @@ private:
     void observe_native_ccu_producers();
     void fence_chip_run_lane_impl(bool require_peer_barrier) noexcept;
     void release_standalone_ccu_fence() noexcept;
+    bool has_irrecoverable_comm_failure() const noexcept;
+    bool has_retryable_comm_deferral() const noexcept;
+    void require_comm_reclamation_permanently_safe() const;
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
@@ -825,6 +866,7 @@ private:
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
+    SimplerNativeRunFn observes_shared_streams_fn_ = nullptr;
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
@@ -904,6 +946,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -912,6 +955,7 @@ private:
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
+    CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(
         void *, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *, const uint8_t *, uint64_t *
     );
@@ -932,7 +976,9 @@ private:
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
+    CommNotifyCleanupFailedFn comm_notify_cleanup_failed_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
+    CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
     KernelInitFn kernel_init_fn_ = nullptr;
     KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;
@@ -940,14 +986,16 @@ private:
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
+    std::unordered_set<uint64_t> consumed_comm_handles_;
     std::unordered_set<uint64_t> global_domain_ids_;
     std::unordered_set<uint64_t> unmapped_global_domain_ids_;
     uint64_t base_comm_handle_ = 0;
+    bool pending_session_marker_error_ = false;
     // Only matching, confirmed stream stop retires a launched CCU generation.
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unconfirmed_ccu_runs_;
     std::atomic<size_t> unconfirmed_ccu_run_count_{0};
-    std::mutex ccu_preparation_mu_;
+    mutable std::mutex ccu_preparation_mu_;
     std::unordered_map<uint64_t, uint64_t> prepared_ccu_workspaces_;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> ccu_preparation_keys_;
     std::unordered_map<int32_t, CcuCallableArtifacts> callable_artifacts_;
@@ -1039,7 +1087,7 @@ private:
         bool permits_prepared_successor{false};
     };
     /** What the storage tag says after a finalize that reached the C entry. */
-    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Noncanonical };
+    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Retained, Noncanonical };
     /** Which operation a lease is being taken for; decides blocking and the admitted phases. */
     enum class NativeRunOp : uint8_t {
         Launch,
@@ -1076,6 +1124,7 @@ private:
     void abandon_after_failed_teardown(std::exception_ptr error) noexcept;
     /** How many runs remain tracked and not proved destroyed, including live runs. */
     size_t unproven_native_run_count() const noexcept;
+    bool has_isolated_native_run() const noexcept;
     /**
      * Detach the run storage of every run not proved destroyed.
      *

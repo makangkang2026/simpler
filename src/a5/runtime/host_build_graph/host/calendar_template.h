@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "calendar_peer.h"
+#include "scheduler/calendar_wire.h"
 #include "calendar_waits.h"
 
 namespace simpler::percounter {
@@ -28,17 +28,22 @@ struct RangeCalendarImage;
 
 namespace range_calendar_detail {
 
+enum class CompletionObserver : uint8_t { PhaseExit, DoneWait, BarrierOnly };
+
 struct RangeCalendarTemplate {
     uint32_t worker_count{0};
     std::vector<uint32_t> indexes;
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
+    std::vector<bool> plain_workers;
     std::vector<bool> polls_task_fanins;
+    std::vector<CompletionObserver> completion_observers;
     std::vector<bool> exit_barriers;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
+    std::vector<CalendarBarrierKind> barrier_schedule;
     std::vector<std::vector<int32_t>> barrier_inputs;
     std::vector<bool> aligned_entry;
     CalendarWaitPlan barrier_waits;
@@ -53,7 +58,6 @@ struct RangeCalendarTemplate {
 struct PreparedOrdinaryCalendar {
     RangeCalendarTemplate layout;
     std::vector<std::byte> prefix;
-    CalendarPeerPlan peers;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
     bool uses_cluster_input_share{false};
@@ -62,8 +66,7 @@ struct PreparedOrdinaryCalendar {
 };
 
 bool prepare_ordinary_calendar(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared,
-    bool enable_peer_hints = false
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
 );
 
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
@@ -71,14 +74,15 @@ inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
            (kind == CalendarBarrierKind::VectorToMix && lane == 0);
 }
 
+// When requested, report all full event-graph checks during cut planning for this phase.
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks = nullptr
 );
 
 bool emit_template(
-    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
-    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result
+    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
+    RangeCalendarTemplate &result, bool phase_exit_sync = false
 );
 
 }  // namespace range_calendar_detail

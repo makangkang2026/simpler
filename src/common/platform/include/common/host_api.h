@@ -18,7 +18,9 @@
 #include <vector>
 
 #include "common/chip_swimlane_extension.h"
+#include "common/calendar_phase_exchange.h"
 #include "common/launch_entry_args.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/scheduler_notifications.h"
 
 /**
@@ -34,7 +36,11 @@ struct RegionBanks {
     uint32_t image;
 };
 
-using HostCalendarCacheFactory = std::shared_ptr<void> (*)();
+enum class SchedulerStorageKind { Execution, Profiling };
+enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
+
+enum class CallableHostStateKind { CalendarCache, GraphConfigStructures };
+using HostCallableStateFactory = std::shared_ptr<void> (*)();
 
 // Borrowed source views, valid through stage_launch_metadata; the platform
 // captures values and never takes ownership of the source containers.
@@ -100,10 +106,8 @@ struct HostApiOps {
     void (*set_retained_temp_buffer)(void *runner_ctx, uint32_t pipeline_slot, void *addr, size_t size);
     // Grow that slot to at least `bytes` and report the block naming it. The
     // platform owns the sequence because a managed context must not release the
-    // previous block while a consumer may still read it: there the request takes
-    // a block of its own inside the workspace budget and the previous one stays
-    // where it is until its last consumer retires. A failure leaves the slot
-    // naming whatever it named before, so the caller's old capacity survives.
+    // previous block while a consumer may still read it. Under allocation
+    // pressure the slot can relinquish an idle, undersized block before retrying.
     // `bytes` at or below the retained size is answered from the slot with no
     // allocation. Returns 0 on success.
     int (*acquire_retained_temp)(
@@ -147,11 +151,11 @@ struct HostApiOps {
     // the capacity on offer is whatever the previous bind left behind.
     void (*get_graph_staging)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
     // The bind builds scheduler state at host_out for publication to device_out.
-    // Both bases satisfy alignment and cover bytes. Onboard retains slot-local
-    // host staging and selects shared device scratch for serialized execution,
-    // or a distinct readback target when this run collects scheduler profiling.
+    // Both bases satisfy alignment and cover bytes. Onboard shares execution
+    // scratch across ordered launches and retains profiling storage per run.
     int (*acquire_scheduler_state_storage)(
-        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind
     );
     // Records which device-side scheduler a bind selected, so a caller can
     // observe the choice after the run. The runtime publishes the same value
@@ -311,8 +315,12 @@ struct HostApiOps {
     int (*stage_owned_references)(
         void *, uint32_t, const HostMetadataRegion *, size_t, std::vector<HbgImageReference> *
     ) = nullptr;
-    std::shared_ptr<void> (*acquire_callable_calendar_cache)(
-        void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory
+    std::shared_ptr<void> (*acquire_callable_host_state)(
+        void *runner_ctx, int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+    ) = nullptr;
+    // A cold eager sample needs its own device generation through background readback.
+    int (*acquire_calendar_sample_storage)(
+        void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
     ) = nullptr;
 };
 
@@ -324,7 +332,23 @@ struct HostApiOps {
  */
 struct HostApi {
 public:
+    using AcquireSplitStaging = int (*)(
+        void *runner_ctx, uint32_t slot, size_t input_bytes, size_t retained_bytes, void **input, void **retained
+    );
+
+    void set_calendar_phase_group(const CalendarPhaseGroup *group) { calendar_phase_group_ = group; }
+    const CalendarPhaseGroup *calendar_phase_group() const { return calendar_phase_group_; }
+
+    UrmaRunLease urma;
+
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
+    CalendarFeedbackMode calendar_feedback_mode() const { return calendar_feedback_mode_; }
+    bool can_split_staging() const { return acquire_split_staging_ != nullptr; }
+
+    // This preparation owns the input until the execution proof or cancellation.
+    int acquire_split_staging(size_t input_bytes, size_t retained_bytes, void **input, void **retained) const {
+        return acquire_split_staging_(runner_ctx_, pipeline_slot_, input_bytes, retained_bytes, input, retained);
+    }
 
     int stage_launch_metadata(const HostMetadataRegion *regions, size_t count) const {
         if (ops_->stage_launch_metadata != nullptr)
@@ -355,14 +379,17 @@ public:
     // prewarm callers without a run retain the runner-query fallback.
     HostApi(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
-        std::optional<DiagnosticConfig> diagnostics = std::nullopt
+        std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
         banks_(banks),
         run_epoch_(run_epoch),
         ops_(ops),
-        diagnostics_(diagnostics) {}
+        diagnostics_(diagnostics),
+        acquire_split_staging_(split_staging),
+        calendar_feedback_mode_(feedback_mode) {}
 
     // Compatibility constructor for callers whose regions share one bank.
     HostApi(
@@ -437,14 +464,25 @@ public:
         }
         ops_->get_graph_staging(runner_ctx_, pipeline_slot_, addr, size);
     }
-    int acquire_scheduler_state_storage(size_t bytes, size_t alignment, void **device_out, void **host_out) const {
+    int acquire_scheduler_state_storage(
+        size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind = SchedulerStorageKind::Execution
+    ) const {
         if (ops_->acquire_scheduler_state_storage == nullptr) {
             if (device_out != nullptr) *device_out = nullptr;
             if (host_out != nullptr) *host_out = nullptr;
             return -1;
         }
         return ops_->acquire_scheduler_state_storage(
-            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out
+            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out, kind
+        );
+    }
+    int acquire_calendar_sample_storage(
+        size_t bytes, size_t alignment, void **device, void **host, std::shared_ptr<void> &owner
+    ) const {
+        if (ops_->acquire_calendar_sample_storage == nullptr) return -1;
+        return ops_->acquire_calendar_sample_storage(
+            runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner
         );
     }
     std::shared_ptr<void> get_orchestration_scratch() const {
@@ -464,9 +502,11 @@ public:
         if (ops_->set_prepare_plan != nullptr)
             ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
     }
-    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, HostCalendarCacheFactory factory) const {
-        if (ops_->acquire_callable_calendar_cache == nullptr) return {};
-        return ops_->acquire_callable_calendar_cache(runner_ctx_, callable_id, factory);
+    std::shared_ptr<void> acquire_callable_host_state(
+        int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
+    ) const {
+        if (ops_->acquire_callable_host_state == nullptr) return {};
+        return ops_->acquire_callable_host_state(runner_ctx_, callable_id, kind, factory);
     }
     int acquire_sm_mirror(size_t bytes, size_t alignment, void **addr_out) const {
         if (ops_->acquire_sm_mirror == nullptr) {
@@ -648,4 +688,7 @@ private:
     uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
+    AcquireSplitStaging acquire_split_staging_;
+    CalendarFeedbackMode calendar_feedback_mode_;
+    const CalendarPhaseGroup *calendar_phase_group_{nullptr};
 };

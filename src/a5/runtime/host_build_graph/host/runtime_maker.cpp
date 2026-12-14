@@ -34,6 +34,7 @@
  *     outlives the run and is freed once at Worker finalization.
  */
 
+#include "common/calendar_start_gate.h"
 #include "host/scheduler_notification_address.h"
 #include "host/scheduler_notifications.h"
 
@@ -172,6 +173,22 @@ prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const 
 
 extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     runtime->dev.ccu_workspace_addr = address;
+    return 0;
+}
+
+extern "C" int runtime_calendar_phase_selection_supported_impl() { return 1; }
+
+extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
+
+extern "C" int
+set_run_calendar_start_gate_impl(Runtime *runtime, uint64_t local_address, uint64_t config_address, uint64_t epoch) {
+    if (local_address == 0 || local_address % CALENDAR_START_GATE_ALIGNMENT != 0 ||
+        local_address > UINT64_MAX - CALENDAR_START_GATE_CONFIG_OFFSET ||
+        config_address != local_address + CALENDAR_START_GATE_CONFIG_OFFSET || epoch == 0)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    runtime->dev.calendar_start_gate_local = local_address;
+    runtime->dev.calendar_start_gate_config = config_address;
+    runtime->dev.calendar_start_gate_epoch = epoch;
     return 0;
 }
 
@@ -717,11 +734,14 @@ void release_scheduler_state(Runtime *runtime) {
     }
 }
 
+using simpler::percounter::HostPreparePlan;
+
 int create_scheduler_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
-    uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, bool enable_peer_hints
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
+    const sm_layout::HeapRebase &heap
 ) {
+    const int32_t total_tasks = plan.total_tasks;
+    const uint64_t task_window_size = plan.task_capacity;
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
         LOG_ERROR(
@@ -749,10 +769,10 @@ int create_scheduler_state(
             ++classified;
             continue;
         }
-        const auto &packed = task_image::task_at(uploaded_sm, device_segments, task_ref);
-        const auto &payload = packed.payload;
+        const TaskDescriptor &task = slot.to_descriptor();
+        const TaskPayload &payload = slot.to_payload();
         bool inline_dispatch_task = false;
-        if (packed.task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
+        if (task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
             payload.fanin_count > CHIP_MAX_FANIN || (payload.fanin_count > 0 && payload.fanin_data() == nullptr)) {
             LOG_ERROR("A5 HBG calendar: invalid task or fanin count at ref=%" PRId64, task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -811,7 +831,7 @@ int create_scheduler_state(
         }
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             const bool enabled = slot.active_mask.has(static_cast<SubtaskSlot>(subtask_slot));
-            const int32_t kernel_id = packed.task.kernel_id[subtask_slot];
+            const int32_t kernel_id = task.kernel_id[subtask_slot];
             if ((!enabled && kernel_id != INVALID_KERNEL_ID) ||
                 (enabled &&
                  (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID || runtime->get_function_bin_addr(kernel_id) == 0))) {
@@ -824,7 +844,8 @@ int create_scheduler_state(
         }
         const auto &predicate = payload.predicate;
         if (!scheduler_dispatch_predicate_metadata_valid(
-                predicate.addr, predicate.elem_size, static_cast<uint8_t>(predicate.op)
+                sm_layout::rebased_heap_addr(predicate.addr, heap), predicate.elem_size,
+                static_cast<uint8_t>(predicate.op)
             )) {
             LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has malformed predicate metadata", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -835,7 +856,7 @@ int create_scheduler_state(
         }
         SchedulerTaskMetadata &metadata = task_metadata[static_cast<size_t>(task_ref)];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
-            metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(packed.task.kernel_id[subtask_slot]);
+            metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(task.kernel_id[subtask_slot]);
         }
         metadata.active_mask = active_mask;
         metadata.inline_task = inline_dispatch_task;
@@ -846,25 +867,8 @@ int create_scheduler_state(
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks))
         return PTO_RUNTIME_ERR_INTERNAL;
     return simpler::percounter::publish_calendar_state(
-        runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm, enable_peer_hints
+        runtime, api, host_sm_handle, plan, task_metadata, inline_completed_task_refs, heap
     );
-}
-
-struct HostPreparePlan : RetainedHostPrepareState {
-    GraphCalendarHints calendar_hints;
-    bool enable_peer_hints{false};
-};
-
-bool has_synchronous_full_mix_wave(const OrchestratorState &orch, int32_t total_tasks, int32_t clusters) {
-    bool has_full_wave = false;
-    for (int32_t task = 0; task < total_tasks; ++task) {
-        const auto &slot = orch.sm_header->tasks.storage_at(task).slot;
-        if (slot.task_kind == TaskKind::GRAPH || slot.may_defer || slot.task_attrs.has_predicate()) return false;
-        if (slot.logical_block_num == clusters && slot.active_mask.raw() == 7 && slot.task_attrs.requires_sync_start())
-            has_full_wave = true;
-    }
-    return has_full_wave;
 }
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
@@ -873,10 +877,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
-    const auto &bind_usage = plan.bind_usage;
     const uint64_t upload_bytes = image_bytes;
-    const sm_layout::SegmentOffsets device_segments =
-        task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
@@ -936,37 +937,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
-    // Task records and the read-only graph share one delivered image. Mutable
-    // scheduler storage is allocated and initialized separately.
-    constexpr size_t image_alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
-    static_assert(DeviceArena::kDefaultBaseAlign % image_alignment == 0);
-    void *staging_addr = nullptr;
-    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), image_alignment, &staging_addr) != 0 ||
-        staging_addr == nullptr) {
-        LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    char *upload_base = static_cast<char *>(staging_addr);
-
-    const uint64_t compacted = task_image::pack(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base,
-        reinterpret_cast<uint64_t>(device_sm)
-    );
-    always_assert(compacted == image_bytes);
-    if (const int rc = create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
-            plan.enable_peer_hints
-        );
-        rc != 0)
-        return rc;
-
-    // Prepared, not published: `publish_run_image_impl` stages this write for
-    // the launch-owned upload and records its host staging cost. The pool counters travel
-    // with the record because only this bind knows them; the rest of that
-    // segment's attributes the publication rebuilds from `dev` and the length.
-    runtime->set_pending_publication(
-        device_sm, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems, bind_usage.scalar_elems
-    );
+    if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
     return total_tasks;
 }
 
@@ -1183,9 +1154,6 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    const bool on_a5 = std::strcmp(get_platform(), "a5") == 0;
-    const bool use_full_wave_path = on_a5 && has_synchronous_full_mix_wave(orchestrator, total_tasks, block_dim);
-    plan.enable_peer_hints = on_a5 && !use_full_wave_path;
     if (!simpler::hbg::plan_and_rewrite_host_heap(
             orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
         )) {
@@ -1221,7 +1189,8 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage).end;
+    plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
+    const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Orchestration determines the required span. Bind checks it against the
@@ -1247,6 +1216,7 @@ int32_t run_host_orchestration(
     plan.heap_bytes = heap_bytes;
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
+    plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1794,14 +1764,9 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-extern "C" bool runtime_has_completion_feedback_impl(const Runtime *runtime) {
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime) {
     const auto publication = runtime->prepared_publication();
-    return publication && static_cast<bool>(publication->on_execution_complete);
-}
-
-extern "C" void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) {
-    const auto publication = runtime->prepared_publication();
-    if (publication && publication->on_execution_complete) publication->on_execution_complete(*api);
+    return publication && publication->on_execution_complete ? &publication->on_execution_complete : nullptr;
 }
 
 /**

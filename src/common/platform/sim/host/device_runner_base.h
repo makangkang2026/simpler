@@ -76,6 +76,7 @@
 #include "host/scope_stats_collector.h"
 #include "runtime.h"
 
+enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 // Width sim resolves the CallConfig "auto" sentinel to, deliberately below
@@ -379,21 +380,39 @@ public:
         return caller_device_buffers_.has_domain_owner(session, allocation);
     }
 
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.start_domain_session_release(session);
+    }
+
     bool begin_domain_session_release(uint64_t session) {
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        if (outcome != SIMPLER_DOMAIN_RELEASE_CONFIRMED && outcome != SIMPLER_DOMAIN_RELEASE_UNCONFIRMED) return false;
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
+    }
+
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.start_domain_release(session, allocation);
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED)
+            return caller_device_buffers_.finish_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED)
+            return caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+        return false;
     }
     /**
      * Declare which caller allocations `identity` produces; see host/caller_device_buffers.h.
@@ -469,7 +488,8 @@ public:
      * caller writes the whole range it uses before shipping it.
      */
     int acquire_scheduler_state_storage(
-        uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+        uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind
     );
     std::shared_ptr<void> get_orchestration_scratch(uint32_t slot) const {
         return slot < orchestration_scratch_.size() ? orchestration_scratch_[slot] : std::shared_ptr<void>{};
@@ -515,10 +535,12 @@ public:
     );
     int record_host_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, void *host_dlopen_handle, void *host_orch_func_ptr,
-        std::vector<ArgDirection> signature
+        std::vector<ArgDirection> signature, bool calendar_pgo_disabled
     );
     int unregister_callable(int32_t callable_id);
-    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)());
+    std::shared_ptr<void>
+    acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
+    void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
     bool has_callable(int32_t callable_id) const;
 
     /**
@@ -1030,7 +1052,11 @@ protected:
     // HostApi acquire_scheduler_state_storage and
     // utils/retained_scheduler_storage.h, which holds the grow, alignment and
     // failure rules.
-    RunResourceSlots<RetainedSchedulerStorage> scheduler_state_storage_;
+    struct SchedulerBindStorage {
+        RetainedSchedulerStorage execution;
+        RetainedSchedulerStorage profiling;
+    };
+    RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the
@@ -1104,7 +1130,7 @@ protected:
         RunResourceSlots<void *>::Storage retained_temp_addrs;
         RunResourceSlots<size_t>::Storage retained_temp_sizes;
         RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
-        RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
+        RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;
         RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;
@@ -1187,7 +1213,9 @@ protected:
         // hbg path
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        bool calendar_pgo_disabled{false};
         std::shared_ptr<void> calendar_cache;
+        std::shared_ptr<void> graph_config_structures;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -1195,6 +1223,7 @@ protected:
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
     std::mutex callable_registration_mu_;
+    bool calendar_pgo_disabled_{false};
     std::unordered_set<int32_t> aicpu_seen_callable_ids_;
     size_t aicpu_dlopen_total_{0};
     size_t host_dlopen_total_{0};
